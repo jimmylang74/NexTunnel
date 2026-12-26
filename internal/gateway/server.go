@@ -33,7 +33,7 @@ type Server struct {
 func NewServer(cfg *config.GatewayConfig) (*Server, error) {
 	return &Server{
 		cfg: cfg,
-		hub: NewHub(),
+		hub: NewHub(cfg.GracePeriod(), cfg.BufferMaxBytes()),
 	}, nil
 }
 

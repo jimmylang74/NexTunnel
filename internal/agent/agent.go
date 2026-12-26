@@ -71,11 +71,15 @@ func (a *BaseAgent) ConnectToGateway(ctx context.Context) error {
 	creds := credentials.NewTLS(tlsConfig)
 
 	// Keepalive parameters: 60s PING interval keeps NAT mappings alive; the
-	// Gateway's enforcement MinTime (25s) accepts them. Timeout=5s: reconnect
-	// if a PING goes unacknowledged (fast dead-connection detection).
+	// Gateway's enforcement MinTime (25s) accepts them. Timeout=20s: only
+	// declare the connection dead after 20s without a PING ACK, so transient
+	// public-internet jitter (a couple of lost PINGs) does not trigger a
+	// reconnect. The Gateway's tunnel grace period (default 30s, see
+	// config.GatewayConfig) covers the short reconnect window, so tunnels
+	// survive the blip.
 	kp := keepalive.ClientParameters{
 		Time:                grpcKeepaliveInterval,
-		Timeout:             5 * time.Second,
+		Timeout:             20 * time.Second,
 		PermitWithoutStream: true,
 	}
 

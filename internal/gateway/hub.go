@@ -16,6 +16,32 @@ type Hub struct {
 	clients map[string]*ClientConn
 	tunnels map[string]*TunnelRoute // tunnel_id → route
 	stats   *Stats
+
+	// gracePeriod is how long a tunnel's route is kept alive after one of its
+	// endpoints briefly disconnects, waiting for that endpoint to reconnect.
+	// See config.GatewayConfig.TunnelGracePeriodSec.
+	gracePeriod time.Duration
+	// bufferMaxBytes is the per-tunnel cap for data buffered while an endpoint
+	// is suspended (see config.GatewayConfig.TunnelBufferMaxKB).
+	bufferMaxBytes int
+
+	// downNodes / downClients record endpoints that are currently disconnected
+	// but within the grace period: name → time when their tunnels will be
+	// torn down if they have not reconnected by then.
+	downNodes   map[string]time.Time
+	downClients map[string]time.Time
+
+	// janitorStop terminates the background grace-period janitor goroutine.
+	janitorStop chan struct{}
+	janitorOnce sync.Once
+}
+
+// bufferedChunk is one payload buffered while a tunnel's destination endpoint
+// is suspended. toNode selects the destination: true = node (home) side,
+// false = client side.
+type bufferedChunk struct {
+	data   []byte
+	toNode bool
 }
 
 // TunnelRoute records the routing info for an active tunnel.
@@ -25,6 +51,18 @@ type TunnelRoute struct {
 	ClientName  string
 	BackendName string
 	CreatedAt   time.Time
+
+	// buf holds TunnelData payloads that could not be delivered because the
+	// destination endpoint was briefly disconnected (suspended). They are
+	// flushed in order when the endpoint reconnects within the grace period.
+	// Guarded by Hub.mu.
+	buf      []bufferedChunk
+	bufBytes int
+
+	// pendingClose, when non-empty, names the endpoint that must receive a
+	// TunnelClose as soon as it reconnects (the close was initiated by the
+	// other side while this endpoint was suspended). Guarded by Hub.mu.
+	pendingClose string
 }
 
 // NodeConn represents a connected Home Agent.
@@ -48,14 +86,24 @@ type ClientConn struct {
 	Connected bool
 }
 
-// NewHub creates a new Hub.
-func NewHub() *Hub {
-	return &Hub{
-		nodes:   make(map[string]*NodeConn),
-		clients: make(map[string]*ClientConn),
-		tunnels: make(map[string]*TunnelRoute),
-		stats:   NewStats(),
+// NewHub creates a new Hub with the given grace period (how long tunnels are
+// suspended while an endpoint reconnects) and per-tunnel suspend buffer cap.
+// Starts a background janitor that tears down tunnels whose grace period
+// expired.
+func NewHub(gracePeriod time.Duration, bufferMaxBytes int) *Hub {
+	h := &Hub{
+		nodes:          make(map[string]*NodeConn),
+		clients:        make(map[string]*ClientConn),
+		tunnels:        make(map[string]*TunnelRoute),
+		stats:          NewStats(),
+		gracePeriod:    gracePeriod,
+		bufferMaxBytes: bufferMaxBytes,
+		downNodes:      make(map[string]time.Time),
+		downClients:    make(map[string]time.Time),
+		janitorStop:    make(chan struct{}),
 	}
+	go h.runJanitor()
+	return h
 }
 
 // Stats returns the hub's statistics collector.
@@ -66,9 +114,12 @@ func (h *Hub) Stats() *Stats {
 // RegisterNode registers a Home Agent. The stopCh belongs to the owning
 // stream; the hub never closes it (the stream closes it when its recv loop
 // exits), so the hub must not treat re-registration as a channel close.
+//
+// If the node had disconnected within the grace period, its suspended tunnels
+// are resumed here: buffered data destined for the node is flushed and any
+// pending close (initiated by a client) is delivered.
 func (h *Hub) RegisterNode(name string, backends []*pb.Backend, stream pb.NodeService_StreamServer, sendCh chan *pb.NodeMessage, done chan struct{}, stopCh chan struct{}) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 
 	if existing, ok := h.nodes[name]; ok {
 		// A newer connection for this name arrived while the old stream is
@@ -80,7 +131,7 @@ func (h *Hub) RegisterNode(name string, backends []*pb.Backend, stream pb.NodeSe
 		h.stats.NodeDisconnected(name)
 	}
 
-	h.nodes[name] = &NodeConn{
+	nc := &NodeConn{
 		Name:      name,
 		Backends:  backends,
 		Stream:    stream,
@@ -89,17 +140,78 @@ func (h *Hub) RegisterNode(name string, backends []*pb.Backend, stream pb.NodeSe
 		StopCh:    stopCh,
 		Connected: true,
 	}
+	h.nodes[name] = nc
+	wasDown := false
+	if _, ok := h.downNodes[name]; ok {
+		delete(h.downNodes, name)
+		wasDown = true
+	}
+
+	// Resume suspended tunnels of this node: flush buffered data and deliver
+	// pending closes. Sends go directly to the new connection's channel under
+	// the write lock (non-blocking) so ordering with concurrent data handlers
+	// is preserved.
+	resumed, flushed := 0, 0
+	for id, route := range h.tunnels {
+		if route.NodeName != name {
+			continue
+		}
+		if route.pendingClose == name {
+			delete(h.tunnels, id)
+			sendMsgNonBlock(nc.SendCh, nc.StopCh, &pb.NodeMessage{
+				Payload: &pb.NodeMessage_TunnelClose{
+					TunnelClose: &pb.TunnelClose{TunnelId: id},
+				},
+			})
+			continue
+		}
+		if len(route.buf) == 0 {
+			continue
+		}
+		resumed++
+		kept := route.buf[:0]
+		for _, ch := range route.buf {
+			if !ch.toNode {
+				kept = append(kept, ch) // client-bound: stays buffered for the client
+				continue
+			}
+			sendMsgNonBlock(nc.SendCh, nc.StopCh, &pb.NodeMessage{
+				Payload: &pb.NodeMessage_TunnelData{
+					TunnelData: &pb.TunnelData{TunnelId: id, Data: ch.data},
+				},
+			})
+			flushed++
+		}
+		route.buf = kept
+		route.bufBytes = 0
+		for _, ch := range kept {
+			route.bufBytes += len(ch.data)
+		}
+	}
+
 	h.stats.NodeConnected(name)
+	h.mu.Unlock()
+
+	if wasDown && resumed > 0 {
+		log.Infof("Node %s reconnected within grace period: resumed %d tunnel(s), flushed %d buffered chunk(s)", name, resumed, flushed)
+	}
 	log.Infof("Node registered: %s (backends: %d)", name, len(backends))
 
 	// Event-driven notification: tell all connected clients this node is online.
 	go h.broadcastNodeStatus(name, true)
 }
 
-// UnregisterNode removes a Home Agent, but ONLY if the connection in the hub
-// is still the one identified by stopCh. If a newer connection already
-// replaced it, this is a no-op (prevents a stale stream from killing the
-// current connection). stopCh is NOT closed here — the owning stream closes it.
+// UnregisterNode removes a Home Agent from the active set, but ONLY if the
+// connection in the hub is still the one identified by stopCh. If a newer
+// connection already replaced it, this is a no-op (prevents a stale stream
+// from killing the current connection). stopCh is NOT closed here — the
+// owning stream closes it.
+//
+// The node's tunnels are NOT torn down: they are suspended for the grace
+// period. Data from the (possibly still connected) client side is buffered;
+// if the node reconnects in time, everything resumes seamlessly. The offline
+// notification is deferred to the janitor, which fires only when the grace
+// period actually expires.
 func (h *Hub) UnregisterNode(name string, stopCh chan struct{}) {
 	h.mu.Lock()
 
@@ -113,42 +225,27 @@ func (h *Hub) UnregisterNode(name string, stopCh chan struct{}) {
 	nc.Connected = false
 	delete(h.nodes, name)
 	h.stats.NodeDisconnected(name)
-	log.Infof("Node unregistered: %s", name)
 
-	// Close all tunnels associated with this node
-	for id, route := range h.tunnels {
+	nSuspended := 0
+	for _, route := range h.tunnels {
 		if route.NodeName == name {
-			// Notify client that tunnel is broken
-			if cc, ok := h.clients[route.ClientName]; ok && cc.Connected {
-				select {
-				case cc.SendCh <- &pb.ClientMessage{
-					Payload: &pb.ClientMessage_TunnelError{
-						TunnelError: &pb.TunnelError{
-							TunnelId: id,
-							Message:  "node disconnected",
-						},
-					},
-				}:
-				case <-cc.StopCh:
-				default:
-				}
-			}
-			delete(h.tunnels, id)
+			nSuspended++
 		}
 	}
-
+	h.downNodes[name] = time.Now().Add(h.gracePeriod)
 	h.mu.Unlock()
 
-	// Event-driven notification (outside the lock; broadcastNodeStatus
-	// takes an RLock itself).
-	go h.broadcastNodeStatus(name, false)
+	log.Infof("Node %s disconnected; suspending %d tunnel(s) for %v", name, nSuspended, h.gracePeriod)
 }
 
 // RegisterClient registers a Client Agent. See RegisterNode for the
 // stopCh ownership rules (the hub never closes it).
+//
+// If the client had disconnected within the grace period, its suspended
+// tunnels are resumed here: buffered data destined for the client is flushed
+// and any pending close (initiated by the node) is delivered.
 func (h *Hub) RegisterClient(name string, stream pb.ClientService_StreamServer, sendCh chan *pb.ClientMessage, done chan struct{}, stopCh chan struct{}) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 
 	if existing, ok := h.clients[name]; ok {
 		log.Warnf("Client %s re-registering, replacing stale connection", name)
@@ -156,7 +253,7 @@ func (h *Hub) RegisterClient(name string, stream pb.ClientService_StreamServer, 
 		h.stats.ClientDisconnected(name)
 	}
 
-	h.clients[name] = &ClientConn{
+	cc := &ClientConn{
 		Name:      name,
 		Stream:    stream,
 		SendCh:    sendCh,
@@ -164,12 +261,69 @@ func (h *Hub) RegisterClient(name string, stream pb.ClientService_StreamServer, 
 		StopCh:    stopCh,
 		Connected: true,
 	}
+	h.clients[name] = cc
+	wasDown := false
+	if _, ok := h.downClients[name]; ok {
+		delete(h.downClients, name)
+		wasDown = true
+	}
+
+	// Resume suspended tunnels of this client (see RegisterNode for the
+	// flush mechanics).
+	resumed, flushed := 0, 0
+	for id, route := range h.tunnels {
+		if route.ClientName != name {
+			continue
+		}
+		if route.pendingClose == name {
+			delete(h.tunnels, id)
+			sendMsgNonBlock(cc.SendCh, cc.StopCh, &pb.ClientMessage{
+				Payload: &pb.ClientMessage_TunnelClose{
+					TunnelClose: &pb.TunnelClose{TunnelId: id},
+				},
+			})
+			continue
+		}
+		if len(route.buf) == 0 {
+			continue
+		}
+		resumed++
+		kept := route.buf[:0]
+		for _, ch := range route.buf {
+			if ch.toNode {
+				kept = append(kept, ch) // node-bound: stays buffered for the node
+				continue
+			}
+			sendMsgNonBlock(cc.SendCh, cc.StopCh, &pb.ClientMessage{
+				Payload: &pb.ClientMessage_TunnelData{
+					TunnelData: &pb.TunnelData{TunnelId: id, Data: ch.data},
+				},
+			})
+			flushed++
+		}
+		route.buf = kept
+		route.bufBytes = 0
+		for _, ch := range kept {
+			route.bufBytes += len(ch.data)
+		}
+	}
+
 	h.stats.ClientConnected(name)
+	h.mu.Unlock()
+
+	if wasDown && resumed > 0 {
+		log.Infof("Client %s reconnected within grace period: resumed %d tunnel(s), flushed %d buffered chunk(s)", name, resumed, flushed)
+	}
 	log.Infof("Client registered: %s", name)
 }
 
-// UnregisterClient removes a Client Agent, but ONLY if the connection in the
-// hub is still the one identified by stopCh (see UnregisterNode).
+// UnregisterClient removes a Client Agent from the active set, but ONLY if
+// the connection in the hub is still the one identified by stopCh (see
+// UnregisterNode).
+//
+// The client's tunnels are NOT torn down: they are suspended for the grace
+// period. Data from the (possibly still connected) node side is buffered;
+// if the client reconnects in time, everything resumes seamlessly.
 func (h *Hub) UnregisterClient(name string, stopCh chan struct{}) {
 	h.mu.Lock()
 
@@ -183,27 +337,17 @@ func (h *Hub) UnregisterClient(name string, stopCh chan struct{}) {
 	cc.Connected = false
 	delete(h.clients, name)
 	h.stats.ClientDisconnected(name)
-	log.Infof("Client unregistered: %s", name)
 
-	// Close all tunnels associated with this client
-	for id, route := range h.tunnels {
+	nSuspended := 0
+	for _, route := range h.tunnels {
 		if route.ClientName == name {
-			if nc, ok := h.nodes[route.NodeName]; ok && nc.Connected {
-				select {
-				case nc.SendCh <- &pb.NodeMessage{
-					Payload: &pb.NodeMessage_TunnelClose{
-						TunnelClose: &pb.TunnelClose{TunnelId: id},
-					},
-				}:
-				case <-nc.StopCh:
-				default:
-				}
-			}
-			delete(h.tunnels, id)
+			nSuspended++
 		}
 	}
-
+	h.downClients[name] = time.Now().Add(h.gracePeriod)
 	h.mu.Unlock()
+
+	log.Infof("Client %s disconnected; suspending %d tunnel(s) for %v", name, nSuspended, h.gracePeriod)
 }
 
 // GetNode returns a node by name.
@@ -240,8 +384,22 @@ func (h *Hub) ListNodes() []*pb.NodeInfo {
 }
 
 // HandleTunnelRequest processes a tunnel request from a client.
+//
+// Idempotent: if the client already has a route for this tunnel ID (e.g. it
+// is resending requests after a reconnect — the tunnel was suspended, or was
+// torn down and is being re-established), the request is accepted without
+// disturbing the existing state. A brand-new ID creates the route and asks
+// the node to open the backend connection.
 func (h *Hub) HandleTunnelRequest(req *pb.TunnelRequest, clientName string) {
 	h.mu.Lock()
+
+	if existing, ok := h.tunnels[req.TunnelId]; ok && existing.ClientName == clientName {
+		// Idempotent resume/re-establish signal from the client. The route
+		// (and any buffered data) is kept as-is; if the node side still has
+		// the tunnel, data will simply flow again once both ends are live.
+		h.mu.Unlock()
+		return
+	}
 
 	node, ok := h.nodes[req.NodeName]
 	if !ok || !node.Connected {
@@ -296,40 +454,115 @@ func (h *Hub) HandleTunnelRequest(req *pb.TunnelRequest, clientName string) {
 	}
 }
 
-// HandleNodeData forwards data from a node to the appropriate client.
+// HandleNodeData forwards data from a node to the appropriate client. If the
+// client is suspended (disconnected within the grace period), the data is
+// buffered for the client instead of being dropped.
 func (h *Hub) HandleNodeData(tunnelID string, data []byte) {
-	h.mu.RLock()
-	route, ok := h.tunnels[tunnelID]
-	h.mu.RUnlock()
+	h.stats.RecordTraffic(int64(len(data)))
 
+	h.mu.Lock()
+	route, ok := h.tunnels[tunnelID]
 	if !ok {
+		h.mu.Unlock()
 		return
 	}
 
-	h.stats.RecordTraffic(int64(len(data)))
-	h.sendToClient(route.ClientName, &pb.ClientMessage{
-		Payload: &pb.ClientMessage_TunnelData{
-			TunnelData: &pb.TunnelData{TunnelId: tunnelID, Data: data},
-		},
-	})
+	if cc, ok := h.clients[route.ClientName]; ok && cc.Connected {
+		msg := &pb.ClientMessage{
+			Payload: &pb.ClientMessage_TunnelData{
+				TunnelData: &pb.TunnelData{TunnelId: tunnelID, Data: data},
+			},
+		}
+		sendMsgNonBlock(cc.SendCh, cc.StopCh, msg)
+		h.mu.Unlock()
+		return
+	}
+
+	// Client not reachable. Buffer only while it is within the grace period;
+	// otherwise the janitor will tear the route down momentarily.
+	if _, down := h.downClients[route.ClientName]; !down {
+		h.mu.Unlock()
+		return
+	}
+
+	if route.bufBytes+len(data) > h.bufferMaxBytes {
+		// Buffer full: the outage is longer than the buffer can absorb. Tear
+		// the tunnel down honestly instead of growing memory without bound.
+		delete(h.tunnels, tunnelID)
+		delete(h.downClients, route.ClientName)
+		nodeName := route.NodeName
+		h.mu.Unlock()
+		log.Warnf("Tunnel %s: suspend buffer exceeded %d bytes while client %s is down; tearing down", tunnelID, h.bufferMaxBytes, route.ClientName)
+		h.sendToNode(nodeName, &pb.NodeMessage{
+			Payload: &pb.NodeMessage_TunnelError{
+				TunnelError: &pb.TunnelError{
+					TunnelId: tunnelID,
+					Message:  "suspend buffer overflow",
+				},
+			},
+		})
+		return
+	}
+
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	route.buf = append(route.buf, bufferedChunk{data: cp})
+	route.bufBytes += len(data)
+	h.mu.Unlock()
 }
 
-// HandleClientData forwards data from a client to the appropriate node.
+// HandleClientData forwards data from a client to the appropriate node. If
+// the node is suspended (disconnected within the grace period), the data is
+// buffered for the node instead of being dropped.
 func (h *Hub) HandleClientData(tunnelID string, data []byte) {
-	h.mu.RLock()
-	route, ok := h.tunnels[tunnelID]
-	h.mu.RUnlock()
+	h.stats.RecordTraffic(int64(len(data)))
 
+	h.mu.Lock()
+	route, ok := h.tunnels[tunnelID]
 	if !ok {
+		h.mu.Unlock()
 		return
 	}
 
-	h.stats.RecordTraffic(int64(len(data)))
-	h.sendToNode(route.NodeName, &pb.NodeMessage{
-		Payload: &pb.NodeMessage_TunnelData{
-			TunnelData: &pb.TunnelData{TunnelId: tunnelID, Data: data},
-		},
-	})
+	if nc, ok := h.nodes[route.NodeName]; ok && nc.Connected {
+		msg := &pb.NodeMessage{
+			Payload: &pb.NodeMessage_TunnelData{
+				TunnelData: &pb.TunnelData{TunnelId: tunnelID, Data: data},
+			},
+		}
+		sendMsgNonBlock(nc.SendCh, nc.StopCh, msg)
+		h.mu.Unlock()
+		return
+	}
+
+	// Node not reachable. Buffer only while it is within the grace period.
+	if _, down := h.downNodes[route.NodeName]; !down {
+		h.mu.Unlock()
+		return
+	}
+
+	if route.bufBytes+len(data) > h.bufferMaxBytes {
+		delete(h.tunnels, tunnelID)
+		delete(h.downNodes, route.NodeName)
+		clientName := route.ClientName
+		h.mu.Unlock()
+		log.Warnf("Tunnel %s: suspend buffer exceeded %d bytes while node %s is down; tearing down", tunnelID, h.bufferMaxBytes, route.NodeName)
+		h.sendToClient(clientName, &pb.ClientMessage{
+			Payload: &pb.ClientMessage_TunnelError{
+				TunnelError: &pb.TunnelError{
+					TunnelId: tunnelID,
+					Message:  "suspend buffer overflow",
+				},
+			},
+		})
+		return
+	}
+
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	route.buf = append(route.buf, bufferedChunk{data: cp, toNode: true})
+	route.bufBytes += len(data)
+	h.mu.Unlock()
 }
 
 // HandleTunnelOpenAck forwards an ack from a node to the appropriate client.
@@ -349,7 +582,9 @@ func (h *Hub) HandleTunnelOpenAck(tunnelID string) {
 	})
 }
 
-// HandleTunnelClose closes a tunnel and notifies the other side.
+// HandleTunnelClose closes a tunnel and notifies the other side. If the
+// recipient is suspended (disconnected within the grace period), the close is
+// recorded on the route as pendingClose and delivered when it reconnects.
 func (h *Hub) HandleTunnelClose(tunnelID string, fromNode bool) {
 	h.mu.Lock()
 	route, ok := h.tunnels[tunnelID]
@@ -357,24 +592,51 @@ func (h *Hub) HandleTunnelClose(tunnelID string, fromNode bool) {
 		h.mu.Unlock()
 		return
 	}
-	delete(h.tunnels, tunnelID)
-	h.mu.Unlock()
-
-	log.Infof("Tunnel %s closed (from %s)", tunnelID, map[bool]string{true: "node", false: "client"}[fromNode])
 
 	if fromNode {
-		h.sendToClient(route.ClientName, &pb.ClientMessage{
-			Payload: &pb.ClientMessage_TunnelClose{
-				TunnelClose: &pb.TunnelClose{TunnelId: tunnelID},
-			},
-		})
-	} else {
+		// Recipient is the client.
+		if cc, ok := h.clients[route.ClientName]; ok && cc.Connected {
+			delete(h.tunnels, tunnelID)
+			h.mu.Unlock()
+			log.Infof("Tunnel %s closed (from node)", tunnelID)
+			h.sendToClient(route.ClientName, &pb.ClientMessage{
+				Payload: &pb.ClientMessage_TunnelClose{
+					TunnelClose: &pb.TunnelClose{TunnelId: tunnelID},
+				},
+			})
+			return
+		}
+		if _, down := h.downClients[route.ClientName]; down {
+			route.pendingClose = route.ClientName
+			h.mu.Unlock()
+			log.Infof("Tunnel %s closed by node while client %s is suspended; close pending", tunnelID, route.ClientName)
+			return
+		}
+		delete(h.tunnels, tunnelID)
+		h.mu.Unlock()
+		return
+	}
+
+	// Recipient is the node.
+	if nc, ok := h.nodes[route.NodeName]; ok && nc.Connected {
+		delete(h.tunnels, tunnelID)
+		h.mu.Unlock()
+		log.Infof("Tunnel %s closed (from client)", tunnelID)
 		h.sendToNode(route.NodeName, &pb.NodeMessage{
 			Payload: &pb.NodeMessage_TunnelClose{
 				TunnelClose: &pb.TunnelClose{TunnelId: tunnelID},
 			},
 		})
+		return
 	}
+	if _, down := h.downNodes[route.NodeName]; down {
+		route.pendingClose = route.NodeName
+		h.mu.Unlock()
+		log.Infof("Tunnel %s closed by client while node %s is suspended; close pending", tunnelID, route.NodeName)
+		return
+	}
+	delete(h.tunnels, tunnelID)
+	h.mu.Unlock()
 }
 
 // HandleNodeError forwards an error from a node to the appropriate client.
@@ -505,11 +767,117 @@ func (h *Hub) SendNodeList(clientName string) {
 	})
 }
 
-// Shutdown marks all connections as disconnected. Streams own their stopCh
-// and terminate their goroutines when their recv loops exit, so the hub does
-// not close any channels here: closing SendCh (or StopCh) from the hub would
-// race with stream-owned goroutines and risk send-on-closed panics.
+// sendMsgNonBlock delivers msg to a stream's send channel without ever
+// blocking or panicking. It is called while holding Hub.mu (the caller has
+// already verified the connection state); stopCh guards against sending into
+// a stream that is being torn down concurrently.
+func sendMsgNonBlock[M any](sendCh chan<- M, stopCh <-chan struct{}, msg M) {
+	select {
+	case sendCh <- msg:
+	case <-stopCh:
+	default:
+	}
+}
+
+// runJanitor periodically checks for endpoints whose grace period expired
+// without a reconnect and tears down their tunnels for real.
+func (h *Hub) runJanitor() {
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-h.janitorStop:
+			return
+		case <-ticker.C:
+			h.expireGracePeriods()
+		}
+	}
+}
+
+// expireGracePeriods tears down tunnels of endpoints that stayed disconnected
+// past the grace period, and emits the deferred offline notification for
+// nodes.
+func (h *Hub) expireGracePeriods() {
+	h.mu.Lock()
+	now := time.Now()
+	var offlineNodes []string
+
+	for name, deadline := range h.downNodes {
+		if now.Before(deadline) {
+			continue
+		}
+		delete(h.downNodes, name)
+		for id, route := range h.tunnels {
+			if route.NodeName != name {
+				continue
+			}
+			delete(h.tunnels, id)
+			// Notify the (possibly still connected) client that the tunnel is
+			// really broken now.
+			if cc, ok := h.clients[route.ClientName]; ok && cc.Connected {
+				select {
+				case cc.SendCh <- &pb.ClientMessage{
+					Payload: &pb.ClientMessage_TunnelError{
+						TunnelError: &pb.TunnelError{
+							TunnelId: id,
+							Message:  "node disconnected (grace period expired)",
+						},
+					},
+				}:
+				case <-cc.StopCh:
+				default:
+				}
+			}
+		}
+		offlineNodes = append(offlineNodes, name)
+		log.Infof("Node %s grace period expired; tunnels torn down", name)
+	}
+
+	for name, deadline := range h.downClients {
+		if now.Before(deadline) {
+			continue
+		}
+		delete(h.downClients, name)
+		for id, route := range h.tunnels {
+			if route.ClientName != name {
+				continue
+			}
+			delete(h.tunnels, id)
+			// Notify the (possibly still connected) node that the tunnel is
+			// really broken now.
+			if nc, ok := h.nodes[route.NodeName]; ok && nc.Connected {
+				select {
+				case nc.SendCh <- &pb.NodeMessage{
+					Payload: &pb.NodeMessage_TunnelClose{
+						TunnelClose: &pb.TunnelClose{TunnelId: id},
+					},
+				}:
+				case <-nc.StopCh:
+				default:
+				}
+			}
+		}
+		log.Infof("Client %s grace period expired; tunnels torn down", name)
+	}
+	h.mu.Unlock()
+
+	// Event-driven offline notifications (outside the lock;
+	// broadcastNodeStatus takes an RLock itself).
+	for _, name := range offlineNodes {
+		go h.broadcastNodeStatus(name, false)
+	}
+}
+
+// Shutdown marks all connections as disconnected and stops the janitor.
+// Streams own their stopCh and terminate their goroutines when their recv
+// loops exit, so the hub does not close any channels here: closing SendCh
+// (or StopCh) from the hub would race with stream-owned goroutines and risk
+// send-on-closed panics.
 func (h *Hub) Shutdown() {
+	h.janitorOnce.Do(func() {
+		close(h.janitorStop)
+	})
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 

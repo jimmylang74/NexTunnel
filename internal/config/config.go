@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -26,6 +27,42 @@ type GatewayConfig struct {
 	ClientPort int    `yaml:"client_port"` // Port for Client Agents to connect
 	LogFile    string `yaml:"log_file"`
 	Daemon     bool   `yaml:"daemon"`
+	// TunnelGracePeriodSec is how long the Gateway keeps a tunnel's route alive
+	// after one endpoint (client or node) briefly disconnects, waiting for it to
+	// reconnect. If the endpoint reconnects within this window, the tunnel resumes
+	// seamlessly (routes re-attach, buffered data is flushed). If the window
+	// expires, the tunnel is torn down. 0 or unset defaults to 30s.
+	TunnelGracePeriodSec int `yaml:"tunnel_grace_period_sec"`
+	// TunnelBufferMaxKB is the per-tunnel cap (in KB) for data buffered while an
+	// endpoint is suspended. Prevents unbounded memory growth during long gaps.
+	// 0 or unset defaults to 4096 (4 MiB).
+	TunnelBufferMaxKB int `yaml:"tunnel_buffer_max_kb"`
+}
+
+// DefaultTunnelGracePeriodSec is the default grace period (seconds) used when
+// the config does not specify one.
+const DefaultTunnelGracePeriodSec = 30
+
+// DefaultTunnelBufferMaxKB is the default per-tunnel buffer cap (KB) used when
+// the config does not specify one.
+const DefaultTunnelBufferMaxKB = 4096
+
+// GracePeriod returns the configured tunnel grace period as a time.Duration,
+// falling back to DefaultTunnelGracePeriodSec when unset or non-positive.
+func (c *GatewayConfig) GracePeriod() time.Duration {
+	if c.TunnelGracePeriodSec > 0 {
+		return time.Duration(c.TunnelGracePeriodSec) * time.Second
+	}
+	return DefaultTunnelGracePeriodSec * time.Second
+}
+
+// BufferMaxBytes returns the configured per-tunnel buffer cap in bytes,
+// falling back to DefaultTunnelBufferMaxKB when unset or non-positive.
+func (c *GatewayConfig) BufferMaxBytes() int {
+	if c.TunnelBufferMaxKB > 0 {
+		return c.TunnelBufferMaxKB * 1024
+	}
+	return DefaultTunnelBufferMaxKB * 1024
 }
 
 // HomeConfig is the configuration for the Home Agent role.
@@ -58,6 +95,28 @@ type AgentConfig struct {
 	Proxies    []ProxyMapping `yaml:"proxies"`
 	LogFile    string         `yaml:"log_file"`
 	Daemon     bool           `yaml:"daemon"`
+	// TunnelBufferMaxKB is the per-tunnel cap (in KB) for data buffered
+	// locally while the gateway link is down (upstream data from local
+	// connections on the client side, downstream data from backends on the
+	// home side). When the cap is exceeded the tunnel is closed instead of
+	// growing memory without bound. 0 or unset defaults to 4096 (4 MiB).
+	// Keep this in mind relative to the Gateway's tunnel_grace_period_sec:
+	// the agent buffers for as long as the link is down, bounded by this cap.
+	TunnelBufferMaxKB int `yaml:"tunnel_buffer_max_kb"`
+}
+
+// DefaultAgentTunnelBufferMaxKB is the default per-tunnel suspend buffer cap
+// (KB) used when the agent config does not specify one.
+const DefaultAgentTunnelBufferMaxKB = 4096
+
+// AgentBufferMaxBytes returns the configured per-tunnel suspend buffer cap
+// in bytes, falling back to DefaultAgentTunnelBufferMaxKB when unset or
+// non-positive.
+func (c *AgentConfig) AgentBufferMaxBytes() int {
+	if c.TunnelBufferMaxKB > 0 {
+		return c.TunnelBufferMaxKB * 1024
+	}
+	return DefaultAgentTunnelBufferMaxKB * 1024
 }
 
 // LoadAgentConfig loads the agent configuration from a YAML file.

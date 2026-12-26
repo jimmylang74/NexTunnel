@@ -23,9 +23,10 @@ const (
 type ClientAgent struct {
 	*BaseAgent
 	stream      pb.ClientService_StreamClient
-	sendCh      chan *pb.ClientMessage
-	tunnels     map[string]*clientTunnel
+	sendCh      chan *pb.ClientMessage // current stream's send channel; nil while disconnected (guarded by mu)
+	linkCh      chan struct{}          // closed when the current link dies (guarded by mu); nil while disconnected
 	mu          sync.Mutex
+	tunnels     map[string]*clientTunnel
 	tunnelIDSeq uint64
 }
 
@@ -36,6 +37,12 @@ type clientTunnel struct {
 	LocalConn   net.Conn
 	Acked       chan struct{}
 	Closed      chan struct{}
+
+	// buf holds upstream data read from LocalConn while the gateway link is
+	// down. It is flushed in order once the link is back. Only touched by the
+	// tunnel's forwardLocalToTunnel goroutine, so no extra locking is needed.
+	buf      [][]byte
+	bufBytes int
 }
 
 // NewClientAgent creates a new ClientAgent.
@@ -66,6 +73,33 @@ func (c *ClientAgent) Run(ctx context.Context) {
 	wg.Wait()
 }
 
+// currentLink returns the current stream's send channel and link-death signal.
+// sendCh is nil while the agent is disconnected (tunnels are suspended, not
+// closed); linkCh is non-nil only together with sendCh.
+func (c *ClientAgent) currentLink() (chan *pb.ClientMessage, chan struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sendCh, c.linkCh
+}
+
+// setLink installs a new stream's send channel and link signal.
+func (c *ClientAgent) setLink(sendCh chan *pb.ClientMessage, linkCh chan struct{}) {
+	c.mu.Lock()
+	c.sendCh = sendCh
+	c.linkCh = linkCh
+	c.mu.Unlock()
+}
+
+// clearLink marks the agent as disconnected. Existing tunnels are kept alive
+// (suspended): their forward goroutines buffer upstream data until a new link
+// arrives or the suspend buffer cap is exceeded.
+func (c *ClientAgent) clearLink() {
+	c.mu.Lock()
+	c.sendCh = nil
+	c.linkCh = nil
+	c.mu.Unlock()
+}
+
 func (c *ClientAgent) runStream(ctx context.Context) error {
 	// Open bidirectional stream to Gateway
 	stream, err := c.ClientCl.Stream(ctx)
@@ -87,21 +121,33 @@ func (c *ClientAgent) runStream(ctx context.Context) error {
 	}
 	log.Infof("Registered with Gateway as client %s", c.Config.ClientName)
 
-	// Set up send channel
+	// Set up send channel. sendCh is NEVER closed: tunnel forward goroutines
+	// may still hold a reference and would panic on send-to-closed. Instead
+	// the send loop also selects on stopCh, and disconnection just clears the
+	// agent's current link (tunnels switch to buffering).
 	sendCh := make(chan *pb.ClientMessage, tunnelSendBufferSize)
-	c.sendCh = sendCh
+	linkCh := make(chan struct{})
 	sendDone := make(chan struct{})
+	stopCh := make(chan struct{})
 
-	// Send loop
 	go func() {
 		defer close(sendDone)
-		for msg := range sendCh {
-			if err := stream.Send(msg); err != nil {
-				log.Errorf("Send error: %v", err)
+		for {
+			select {
+			case msg := <-sendCh:
+				if err := stream.Send(msg); err != nil {
+					log.Errorf("Send error: %v", err)
+					return
+				}
+			case <-stopCh:
 				return
 			}
 		}
 	}()
+
+	// Publish the link only after the send loop is running, so forward
+	// goroutines never observe a channel with no consumer.
+	c.setLink(sendCh, linkCh)
 
 	// Start heartbeat
 	hbDone := c.StartHeartbeat(ctx, false, func(msg interface{}) error {
@@ -116,10 +162,14 @@ func (c *ClientAgent) runStream(ctx context.Context) error {
 	for {
 		msg, err := stream.Recv()
 		if err != nil {
-			close(sendCh)
+			// Suspend, do not tear down: clear the link first (forward
+			// goroutines switch to buffering), then retire this stream's send
+			// loop. Tunnels and local connections stay alive; RunWithReconnect
+			// will dial again and the Gateway resumes suspended tunnels within
+			// its grace period.
+			c.clearLink()
+			close(stopCh)
 			<-sendDone
-			c.closeAllTunnels()
-			c.sendCh = nil
 			return fmt.Errorf("recv error: %w", err)
 		}
 
@@ -203,9 +253,11 @@ func (c *ClientAgent) handleLocalConnection(ctx context.Context, localConn net.C
 	c.tunnels[tunnelID] = tunnel
 	c.mu.Unlock()
 
-	// Send tunnel request
-	if c.sendCh == nil {
-		log.Warnf("Tunnel %s: not connected to gateway, closing", tunnelID)
+	// Send tunnel request. New connections are rejected while the gateway link
+	// is down (existing tunnels, by contrast, are suspended and resumed).
+	ch, link := c.currentLink()
+	if ch == nil {
+		log.Warnf("Tunnel %s: gateway link down, rejecting new local connection", tunnelID)
 		localConn.Close()
 		c.removeTunnel(tunnelID)
 		return
@@ -222,7 +274,12 @@ func (c *ClientAgent) handleLocalConnection(ctx context.Context, localConn net.C
 	}
 
 	select {
-	case c.sendCh <- req:
+	case ch <- req:
+	case <-link:
+		log.Warnf("Tunnel %s: gateway link lost while sending request", tunnelID)
+		localConn.Close()
+		c.removeTunnel(tunnelID)
+		return
 	case <-time.After(clientTunnelTimeout):
 		log.Errorf("Tunnel %s: failed to send request (channel full)", tunnelID)
 		localConn.Close()
@@ -252,11 +309,76 @@ func (c *ClientAgent) handleLocalConnection(ctx context.Context, localConn net.C
 
 func (c *ClientAgent) forwardLocalToTunnel(tunnel *clientTunnel) {
 	buf := make([]byte, clientReadBuffer)
+	// wasLinked tracks whether the gateway link was up when this goroutine
+	// last looked. On a down→up transition the tunnel re-sends its
+	// TunnelRequest (idempotent at the Gateway) so that tunnels whose route
+	// was torn down during a long outage are re-established, then flushes any
+	// data buffered during the outage.
+	wasLinked := false
+
 	for {
 		select {
 		case <-tunnel.Closed:
 			return
 		default:
+		}
+
+		ch, link := c.currentLink()
+		if ch == nil {
+			// Link down: keep reading the local connection and buffer the
+			// data so nothing is lost while suspended.
+			tunnel.LocalConn.SetReadDeadline(time.Now().Add(1 * time.Second))
+			n, err := tunnel.LocalConn.Read(buf)
+			if n > 0 {
+				data := make([]byte, n)
+				copy(data, buf[:n])
+				if !c.bufferClientData(tunnel, data) {
+					return
+				}
+			}
+			if err != nil {
+				if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+					continue
+				}
+				if err != io.EOF {
+					log.Debugf("Tunnel %s: local read error: %v", tunnel.ID, err)
+				}
+				// Local connection closed, close tunnel
+				c.handleTunnelClose(tunnel.ID)
+				return
+			}
+			wasLinked = false
+			continue
+		}
+
+		if !wasLinked {
+			wasLinked = true
+			// Re-announce the tunnel to the Gateway. If the route still
+			// exists (suspended or active) this is a no-op; if it was torn
+			// down during a long outage, the Gateway re-establishes it with
+			// the node and the ack is a no-op here (tunnel already Acked).
+			req := &pb.ClientMessage{
+				Payload: &pb.ClientMessage_TunnelRequest{
+					TunnelRequest: &pb.TunnelRequest{
+						TunnelId:    tunnel.ID,
+						NodeName:    tunnel.NodeName,
+						BackendName: tunnel.BackendName,
+					},
+				},
+			}
+			select {
+			case ch <- req:
+			case <-tunnel.Closed:
+				return
+			case <-link:
+				// Link died again immediately; the request is not buffered
+				// (the Gateway never saw it), but the next down→up transition
+				// will re-send it.
+			}
+			// Flush data buffered during the outage, in order.
+			if !c.flushClientBuffer(tunnel, ch, link) {
+				return
+			}
 		}
 
 		tunnel.LocalConn.SetReadDeadline(time.Now().Add(1 * time.Second))
@@ -265,14 +387,18 @@ func (c *ClientAgent) forwardLocalToTunnel(tunnel *clientTunnel) {
 			data := make([]byte, n)
 			copy(data, buf[:n])
 
-			if c.sendCh != nil {
-				select {
-				case c.sendCh <- &pb.ClientMessage{
-					Payload: &pb.ClientMessage_TunnelData{
-						TunnelData: &pb.TunnelData{TunnelId: tunnel.ID, Data: data},
-					},
-				}:
-				case <-tunnel.Closed:
+			msg := &pb.ClientMessage{
+				Payload: &pb.ClientMessage_TunnelData{
+					TunnelData: &pb.TunnelData{TunnelId: tunnel.ID, Data: data},
+				},
+			}
+			select {
+			case ch <- msg:
+			case <-tunnel.Closed:
+				return
+			case <-link:
+				// Link died mid-send: buffer the data so it is not lost.
+				if !c.bufferClientData(tunnel, data) {
 					return
 				}
 			}
@@ -284,12 +410,54 @@ func (c *ClientAgent) forwardLocalToTunnel(tunnel *clientTunnel) {
 			if err != io.EOF {
 				log.Debugf("Tunnel %s: local read error: %v", tunnel.ID, err)
 			}
-			// Local connection closed, close tunnel
+			// Local connection closed, close tunnel (notify gateway best-effort)
 			c.sendTunnelClose(tunnel.ID)
 			c.handleTunnelClose(tunnel.ID)
 			return
 		}
 	}
+}
+
+// bufferClientData appends upstream data to the tunnel's suspend buffer.
+// Returns false if the buffer cap was exceeded (the tunnel was closed).
+func (c *ClientAgent) bufferClientData(tunnel *clientTunnel, data []byte) bool {
+	if tunnel.bufBytes+len(data) > c.Config.AgentBufferMaxBytes() {
+		log.Warnf("Tunnel %s: suspend buffer exceeded cap while gateway link is down; closing local connection", tunnel.ID)
+		c.handleTunnelClose(tunnel.ID)
+		return false
+	}
+	tunnel.buf = append(tunnel.buf, data)
+	tunnel.bufBytes += len(data)
+	return true
+}
+
+// flushClientBuffer sends all data buffered during the outage, in order.
+// Returns false if the tunnel was closed mid-flush. On link death mid-flush
+// it returns true with the unsent remainder kept in the buffer for the next
+// link-up (ordering is preserved because the remainder stays at the front).
+func (c *ClientAgent) flushClientBuffer(tunnel *clientTunnel, ch chan *pb.ClientMessage, link chan struct{}) bool {
+	if len(tunnel.buf) == 0 {
+		return true
+	}
+	log.Infof("Tunnel %s: flushing %d chunk(s) buffered during outage", tunnel.ID, len(tunnel.buf))
+	for _, d := range tunnel.buf {
+		msg := &pb.ClientMessage{
+			Payload: &pb.ClientMessage_TunnelData{
+				TunnelData: &pb.TunnelData{TunnelId: tunnel.ID, Data: d},
+			},
+		}
+		select {
+		case ch <- msg:
+		case <-tunnel.Closed:
+			return false
+		case <-link:
+			// Link died again: keep the remainder buffered.
+			return true
+		}
+	}
+	tunnel.buf = tunnel.buf[:0]
+	tunnel.bufBytes = 0
+	return true
 }
 
 func (c *ClientAgent) handleTunnelOpenAck(tunnelID string) {
@@ -382,15 +550,18 @@ func (c *ClientAgent) removeTunnel(tunnelID string) {
 }
 
 func (c *ClientAgent) sendTunnelClose(tunnelID string) {
-	if c.sendCh != nil {
-		select {
-		case c.sendCh <- &pb.ClientMessage{
-			Payload: &pb.ClientMessage_TunnelClose{
-				TunnelClose: &pb.TunnelClose{TunnelId: tunnelID},
-			},
-		}:
-		default:
-		}
+	ch, link := c.currentLink()
+	if ch == nil {
+		return // link down; the Gateway's grace-period teardown covers it
+	}
+	select {
+	case ch <- &pb.ClientMessage{
+		Payload: &pb.ClientMessage_TunnelClose{
+			TunnelClose: &pb.TunnelClose{TunnelId: tunnelID},
+		},
+	}:
+	case <-link:
+	default:
 	}
 }
 

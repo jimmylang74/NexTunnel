@@ -23,6 +23,8 @@ type HomeAgent struct {
 	*BaseAgent
 	tunnels map[string]*homeTunnel
 	mu      sync.Mutex
+	sendCh  chan *pb.NodeMessage // current stream's send channel; nil while disconnected (guarded by mu)
+	linkCh  chan struct{}        // closed when the current link dies (guarded by mu); nil while disconnected
 }
 
 type homeTunnel struct {
@@ -30,6 +32,12 @@ type homeTunnel struct {
 	BackendName string
 	Conn        net.Conn
 	Closed      chan struct{}
+
+	// buf holds backend data read while the gateway link is down. It is
+	// flushed in order once the link is back. Only touched by the tunnel's
+	// forwardBackendToTunnel goroutine, so no extra locking is needed.
+	buf      [][]byte
+	bufBytes int
 }
 
 // NewHomeAgent creates a new HomeAgent.
@@ -38,6 +46,33 @@ func NewHomeAgent(cfg *config.AgentConfig) *HomeAgent {
 		BaseAgent: NewBaseAgent(cfg),
 		tunnels:   make(map[string]*homeTunnel),
 	}
+}
+
+// currentLink returns the current stream's send channel and link-death signal.
+// sendCh is nil while the agent is disconnected (tunnels are suspended, not
+// closed); linkCh is non-nil only together with sendCh.
+func (h *HomeAgent) currentLink() (chan *pb.NodeMessage, chan struct{}) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.sendCh, h.linkCh
+}
+
+// setLink installs a new stream's send channel and link signal.
+func (h *HomeAgent) setLink(sendCh chan *pb.NodeMessage, linkCh chan struct{}) {
+	h.mu.Lock()
+	h.sendCh = sendCh
+	h.linkCh = linkCh
+	h.mu.Unlock()
+}
+
+// clearLink marks the agent as disconnected. Existing tunnels are kept alive
+// (suspended): their forward goroutines buffer backend data until a new link
+// arrives or the suspend buffer cap is exceeded.
+func (h *HomeAgent) clearLink() {
+	h.mu.Lock()
+	h.sendCh = nil
+	h.linkCh = nil
+	h.mu.Unlock()
 }
 
 // Run starts the Home Agent.
@@ -85,28 +120,47 @@ func (h *HomeAgent) runStream(ctx context.Context) error {
 	})
 	defer close(hbDone)
 
-	// Send channel for outgoing messages
+	// Send channel for outgoing messages. sendCh is NEVER closed: tunnel
+	// forward goroutines may still hold a reference and would panic on
+	// send-to-closed. Instead the send loop also selects on stopCh, and
+	// disconnection just clears the agent's current link (tunnels switch to
+	// buffering).
 	sendCh := make(chan *pb.NodeMessage, tunnelSendBufferSize)
+	linkCh := make(chan struct{})
 	sendDone := make(chan struct{})
+	stopCh := make(chan struct{})
 
-	// Send loop
 	go func() {
 		defer close(sendDone)
-		for msg := range sendCh {
-			if err := stream.Send(msg); err != nil {
-				log.Errorf("Send error: %v", err)
+		for {
+			select {
+			case msg := <-sendCh:
+				if err := stream.Send(msg); err != nil {
+					log.Errorf("Send error: %v", err)
+					return
+				}
+			case <-stopCh:
 				return
 			}
 		}
 	}()
 
+	// Publish the link only after the send loop is running, so forward
+	// goroutines never observe a channel with no consumer.
+	h.setLink(sendCh, linkCh)
+
 	// Receive loop
 	for {
 		msg, err := stream.Recv()
 		if err != nil {
-			close(sendCh)
+			// Suspend, do not tear down: clear the link first (forward
+			// goroutines switch to buffering), then retire this stream's send
+			// loop. Tunnels and backend connections stay alive;
+			// RunWithReconnect will dial again and the Gateway resumes
+			// suspended tunnels within its grace period.
+			h.clearLink()
+			close(stopCh)
 			<-sendDone
-			h.closeAllTunnels()
 			return fmt.Errorf("recv error: %w", err)
 		}
 
@@ -162,15 +216,22 @@ func (h *HomeAgent) handleTunnelOpen(sendCh chan *pb.NodeMessage, req *pb.Tunnel
 		return
 	}
 
-	// Create tunnel
+	// Create tunnel. If a tunnel with the same ID already exists (e.g. the
+	// client re-established after a long outage and the Gateway re-sent
+	// TunnelOpen), replace it: close the stale backend connection first.
+	h.mu.Lock()
+	if old, ok := h.tunnels[req.TunnelId]; ok {
+		delete(h.tunnels, req.TunnelId)
+		close(old.Closed)
+		old.Conn.Close()
+		log.Infof("Tunnel %s: replacing stale tunnel (re-establish after outage)", req.TunnelId)
+	}
 	tunnel := &homeTunnel{
 		ID:          req.TunnelId,
 		BackendName: req.BackendName,
 		Conn:        conn,
 		Closed:      make(chan struct{}),
 	}
-
-	h.mu.Lock()
 	h.tunnels[req.TunnelId] = tunnel
 	h.mu.Unlock()
 
@@ -184,16 +245,54 @@ func (h *HomeAgent) handleTunnelOpen(sendCh chan *pb.NodeMessage, req *pb.Tunnel
 	}
 
 	// Start forwarding from backend to tunnel
-	go h.forwardBackendToTunnel(sendCh, tunnel)
+	go h.forwardBackendToTunnel(tunnel)
 }
 
-func (h *HomeAgent) forwardBackendToTunnel(sendCh chan *pb.NodeMessage, tunnel *homeTunnel) {
+func (h *HomeAgent) forwardBackendToTunnel(tunnel *homeTunnel) {
 	buf := make([]byte, backendReadBufferSize)
+	// wasLinked tracks whether the gateway link was up when this goroutine
+	// last looked. On a down→up transition it flushes any data buffered
+	// during the outage, in order.
+	wasLinked := false
+
 	for {
 		select {
 		case <-tunnel.Closed:
 			return
 		default:
+		}
+
+		ch, link := h.currentLink()
+		if ch == nil {
+			// Link down: keep reading the backend and buffer the data so
+			// nothing is lost while suspended.
+			n, err := tunnel.Conn.Read(buf)
+			if n > 0 {
+				data := make([]byte, n)
+				copy(data, buf[:n])
+				if !h.bufferHomeData(tunnel, data) {
+					return
+				}
+			}
+			if err != nil {
+				if err != io.EOF {
+					log.Debugf("Tunnel %s: backend read error: %v", tunnel.ID, err)
+				}
+				// Backend disconnected, close tunnel
+				h.handleTunnelClose(tunnel.ID)
+				h.notifyTunnelClose(tunnel.ID)
+				return
+			}
+			wasLinked = false
+			continue
+		}
+
+		if !wasLinked {
+			wasLinked = true
+			// Flush data buffered during the outage, in order.
+			if !h.flushHomeBuffer(tunnel, ch, link) {
+				return
+			}
 		}
 
 		n, err := tunnel.Conn.Read(buf)
@@ -202,14 +301,20 @@ func (h *HomeAgent) forwardBackendToTunnel(sendCh chan *pb.NodeMessage, tunnel *
 			data := make([]byte, n)
 			copy(data, buf[:n])
 
-			select {
-			case sendCh <- &pb.NodeMessage{
+			msg := &pb.NodeMessage{
 				Payload: &pb.NodeMessage_TunnelData{
 					TunnelData: &pb.TunnelData{TunnelId: tunnel.ID, Data: data},
 				},
-			}:
+			}
+			select {
+			case ch <- msg:
 			case <-tunnel.Closed:
 				return
+			case <-link:
+				// Link died mid-send: buffer the data so it is not lost.
+				if !h.bufferHomeData(tunnel, data) {
+					return
+				}
 			}
 		}
 		if err != nil {
@@ -218,13 +323,70 @@ func (h *HomeAgent) forwardBackendToTunnel(sendCh chan *pb.NodeMessage, tunnel *
 			}
 			// Backend disconnected, close tunnel
 			h.handleTunnelClose(tunnel.ID)
-			sendCh <- &pb.NodeMessage{
-				Payload: &pb.NodeMessage_TunnelClose{
-					TunnelClose: &pb.TunnelClose{TunnelId: tunnel.ID},
-				},
-			}
+			h.notifyTunnelClose(tunnel.ID)
 			return
 		}
+	}
+}
+
+// bufferHomeData appends backend data to the tunnel's suspend buffer.
+// Returns false if the buffer cap was exceeded (the tunnel was closed).
+func (h *HomeAgent) bufferHomeData(tunnel *homeTunnel, data []byte) bool {
+	if tunnel.bufBytes+len(data) > h.Config.AgentBufferMaxBytes() {
+		log.Warnf("Tunnel %s: suspend buffer exceeded cap while gateway link is down; closing backend connection", tunnel.ID)
+		h.handleTunnelClose(tunnel.ID)
+		return false
+	}
+	tunnel.buf = append(tunnel.buf, data)
+	tunnel.bufBytes += len(data)
+	return true
+}
+
+// flushHomeBuffer sends all data buffered during the outage, in order.
+// Returns false if the tunnel was closed mid-flush. On link death mid-flush
+// it returns true with the unsent remainder kept in the buffer for the next
+// link-up (ordering is preserved because the remainder stays at the front).
+func (h *HomeAgent) flushHomeBuffer(tunnel *homeTunnel, ch chan *pb.NodeMessage, link chan struct{}) bool {
+	if len(tunnel.buf) == 0 {
+		return true
+	}
+	log.Infof("Tunnel %s: flushing %d chunk(s) buffered during outage", tunnel.ID, len(tunnel.buf))
+	for _, d := range tunnel.buf {
+		msg := &pb.NodeMessage{
+			Payload: &pb.NodeMessage_TunnelData{
+				TunnelData: &pb.TunnelData{TunnelId: tunnel.ID, Data: d},
+			},
+		}
+		select {
+		case ch <- msg:
+		case <-tunnel.Closed:
+			return false
+		case <-link:
+			// Link died again: keep the remainder buffered.
+			return true
+		}
+	}
+	tunnel.buf = tunnel.buf[:0]
+	tunnel.bufBytes = 0
+	return true
+}
+
+// notifyTunnelClose best-effort informs the Gateway that a tunnel is closed.
+// If the link is down the message is skipped; the Gateway's grace-period
+// teardown covers the route in that case.
+func (h *HomeAgent) notifyTunnelClose(tunnelID string) {
+	ch, link := h.currentLink()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- &pb.NodeMessage{
+		Payload: &pb.NodeMessage_TunnelClose{
+			TunnelClose: &pb.TunnelClose{TunnelId: tunnelID},
+		},
+	}:
+	case <-link:
+	default:
 	}
 }
 
