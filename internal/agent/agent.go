@@ -55,10 +55,16 @@ func (a *BaseAgent) ConnectToGateway(ctx context.Context) error {
 		PermitWithoutStream: true,
 	}
 
-	conn, err := grpc.DialContext(ctx, a.Config.VPSAddress,
+	// Use a dedicated dial timeout so a failing handshake (e.g. TLS cert
+	// mismatch) fails fast with a concrete error instead of blocking forever.
+	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+
+	conn, err := grpc.DialContext(dialCtx, a.Config.VPSAddress,
 		grpc.WithTransportCredentials(creds),
 		grpc.WithKeepaliveParams(kp),
 		grpc.WithBlock(),
+		grpc.WithReturnConnectionError(),
 	)
 	if err != nil {
 		return fmt.Errorf("dial gateway: %w", err)

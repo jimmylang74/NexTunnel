@@ -64,17 +64,32 @@ make build-local
 make help
 ```
 
+> 🔑 **生产构建必须指定 Gateway 地址（GATEWAY_HOSTS）**：
+> Agent 通过 IP/域名连接 Gateway 并做 TLS 主机名验证，因此 Gateway 证书必须包含该地址的 SAN。
+> 默认 `GATEWAY_HOSTS=127.0.0.1,localhost` **仅适用于本地测试**。生产构建请传入真实 VPS IP/域名：
+>
+> ```bash
+> # 生产构建（示例使用 RFC 5737 文档 IP，请替换为你的真实 VPS 地址）
+> make build GATEWAY_HOSTS=203.0.113.10
+> # 多个地址用逗号分隔（IP 和域名均可）
+> make build GATEWAY_HOSTS=203.0.113.10,tunnel.example.com
+> # 直接调用脚本时也可用 --gateway-hosts 或环境变量 GATEWAY_HOSTS
+> ./scripts/rebuild-all.sh --gateway-hosts 203.0.113.10
+> ```
+>
+> 若未指定而使用默认的 localhost SAN，构建出的二进制在生产环境中 agent 将无法通过 TLS 验证。
+
 **构建流程**（4 步）：
 1. 构建 `certgen` 证书工具
 2. 准备根 CA（复用 / 新建 / 指定目录）
-3. 为 4 个目标平台生成 gateway + agent 证书
+3. 为 4 个目标平台生成 gateway + agent 证书（gateway 证书嵌入 `GATEWAY_HOSTS` 的 IP/DNS SAN）
 4. 交叉编译全部 8 个二进制到 `dist/`
 
 > ⚠️ **CA 一致性**：二进制内嵌了节点证书。若要让新二进制与**已部署的服务**兼容，
 > 重建时必须使用相同的 CA（`make rebuild-ca CA_DIR=<CA目录>`）；若生成全新 CA（`make fresh`），
 > 则所有服务都需要用新证书重新部署。
 
-> 💡 也可直接运行底层脚本：`./scripts/rebuild-all.sh [--fresh|--ca-dir DIR|--clean]`
+> 💡 也可直接运行底层脚本：`./scripts/rebuild-all.sh [--fresh|--ca-dir DIR|--clean|--gateway-hosts HOSTS]`
 
 > 🔒 **安全提醒**：构建出的二进制内嵌了节点私钥，**请勿公开发布**（不要上传到公共 Release）。
 > 根 CA 私钥（`certs/ca/ca.key`）是最高机密，请妥善保管。

@@ -17,6 +17,11 @@ BUILD_TIME := $(shell date -u '+%Y-%m-%d_%H:%M:%S')
 # rebuild-ca 目标使用的 CA 目录（可用 make rebuild-ca CA_DIR=xxx 覆盖）
 CA_DIR ?= certs/ca
 
+# Gateway 证书 SAN（agent 用它做 TLS 主机名验证）。
+# 默认仅本地回环，生产构建必须传入真实 VPS IP/域名：
+#   make build GATEWAY_HOSTS=203.0.113.10,tunnel.example.com
+GATEWAY_HOSTS ?= 127.0.0.1,localhost
+
 .PHONY: all build fresh clean-build rebuild-ca build-local proto test lint clean help
 
 # ─────────────────────────────────────────────
@@ -26,20 +31,20 @@ all: build
 
 # 全量重建：生成/复用 CA + 所有节点证书 + 交叉编译全部平台二进制
 build:
-	@./scripts/rebuild-all.sh
+	@GATEWAY_HOSTS="$(GATEWAY_HOSTS)" ./scripts/rebuild-all.sh
 
 # 全新 CA 重建（用于完全重新部署，所有服务需重新部署）
 fresh:
-	@./scripts/rebuild-all.sh --fresh
+	@GATEWAY_HOSTS="$(GATEWAY_HOSTS)" ./scripts/rebuild-all.sh --fresh
 
 # 先清理旧产物再全量重建
 clean-build:
-	@./scripts/rebuild-all.sh --clean
+	@GATEWAY_HOSTS="$(GATEWAY_HOSTS)" ./scripts/rebuild-all.sh --clean
 
 # 复用指定 CA 重建（例如复用当前部署 CA 使二进制兼容现有服务）
-# 用法: make rebuild-ca CA_DIR=scripts/certs/ca
+# 用法: make rebuild-ca CA_DIR=scripts/certs/ca GATEWAY_HOSTS=<真实VPS_IP>
 rebuild-ca:
-	@./scripts/rebuild-all.sh --ca-dir $(CA_DIR)
+	@GATEWAY_HOSTS="$(GATEWAY_HOSTS)" ./scripts/rebuild-all.sh --ca-dir $(CA_DIR)
 
 # ─────────────────────────────────────────────
 # 仅构建当前平台（需 internal/certs/embedded/ 已有证书）
@@ -88,6 +93,11 @@ help:
 	@echo "  clean-build  清理旧产物后全量重建"
 	@echo "  rebuild-ca   复用指定 CA 重建: make rebuild-ca CA_DIR=scripts/certs/ca"
 	@echo "  build-local  仅构建当前平台"
+	@echo ""
+	@echo "重要变量:"
+	@echo "  GATEWAY_HOSTS  Gateway 证书 SAN（生产构建必须传真实 VPS IP/域名）"
+	@echo "                 例: make build GATEWAY_HOSTS=203.0.113.10"
+	@echo "                 默认 127.0.0.1,localhost（仅本地测试！）"
 	@echo ""
 	@echo "其他目标:"
 	@echo "  proto        重新生成 protobuf 代码"
