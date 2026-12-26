@@ -325,8 +325,14 @@ func (c *ClientAgent) forwardLocalToTunnel(tunnel *clientTunnel) {
 
 		ch, link := c.currentLink()
 		if ch == nil {
-			// Link down: keep reading the local connection and buffer the
-			// data so nothing is lost while suspended.
+			// Link down: mark the tunnel as unlinked on EVERY iteration —
+			// including read timeouts — so that when the link comes back the
+			// re-announce + flush step below is guaranteed to run. (Clearing
+			// the flag only on successful reads would skip it for idle
+			// connections whose reads just time out during the outage.)
+			wasLinked = false
+			// Keep reading the local connection and buffer the data so
+			// nothing is lost while suspended.
 			tunnel.LocalConn.SetReadDeadline(time.Now().Add(1 * time.Second))
 			n, err := tunnel.LocalConn.Read(buf)
 			if n > 0 {
@@ -343,11 +349,11 @@ func (c *ClientAgent) forwardLocalToTunnel(tunnel *clientTunnel) {
 				if err != io.EOF {
 					log.Debugf("Tunnel %s: local read error: %v", tunnel.ID, err)
 				}
-				// Local connection closed, close tunnel
+				// Local connection closed, close tunnel (notify gateway best-effort)
+				c.sendTunnelClose(tunnel.ID)
 				c.handleTunnelClose(tunnel.ID)
 				return
 			}
-			wasLinked = false
 			continue
 		}
 
@@ -357,6 +363,7 @@ func (c *ClientAgent) forwardLocalToTunnel(tunnel *clientTunnel) {
 			// exists (suspended or active) this is a no-op; if it was torn
 			// down during a long outage, the Gateway re-establishes it with
 			// the node and the ack is a no-op here (tunnel already Acked).
+			log.Debugf("Tunnel %s: link restored, re-announcing to gateway", tunnel.ID)
 			req := &pb.ClientMessage{
 				Payload: &pb.ClientMessage_TunnelRequest{
 					TunnelRequest: &pb.TunnelRequest{
