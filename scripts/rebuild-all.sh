@@ -36,7 +36,8 @@ DIST_DIR="$PROJECT_DIR/dist"
 FRESH_CA=false
 CLEAN_FIRST=false
 
-# Gateway 证书 SAN：优先环境变量 GATEWAY_HOSTS，默认仅本地回环（生产必须显式指定真实 IP/域名）
+# Gateway 证书 SAN（可选）：agent 通过 CA pinning + mTLS 验证 Gateway，
+# 不做 IP/主机名验证，默认 127.0.0.1,localhost 即可用于生产
 GATEWAY_HOSTS="${GATEWAY_HOSTS:-127.0.0.1,localhost}"
 
 cd "$PROJECT_DIR"

@@ -64,25 +64,25 @@ make build-local
 make help
 ```
 
-> 🔑 **生产构建必须指定 Gateway 地址（GATEWAY_HOSTS）**：
-> Agent 通过 IP/域名连接 Gateway 并做 TLS 主机名验证，因此 Gateway 证书必须包含该地址的 SAN。
-> 默认 `GATEWAY_HOSTS=127.0.0.1,localhost` **仅适用于本地测试**。生产构建请传入真实 VPS IP/域名：
+> 🔑 **Gateway 地址验证策略（CA pinning）**：
+> Agent 连接 Gateway 时**不做 IP/主机名验证**，而是通过以下方式建立信任：
+> - **CA pinning**：二进制内嵌根 CA 证书，只接受由该 CA 签发的 Gateway 证书
+> - **mTLS**：Gateway 同时验证 Agent 证书（双向认证）
+>
+> 因此**生产构建无需在 Gateway 证书中嵌入真实 VPS IP**（默认 SAN `127.0.0.1,localhost` 即可），
+> 真实 VPS 地址只存在于各节点的本地配置文件中，不会进入分发的二进制。
+>
+> 如需在 Gateway 证书中额外加入 IP/域名 SAN（例如兼容旧版验证逻辑或浏览器访问），仍可指定：
 >
 > ```bash
-> # 生产构建（示例使用 RFC 5737 文档 IP，请替换为你的真实 VPS 地址）
-> make build GATEWAY_HOSTS=203.0.113.10
-> # 多个地址用逗号分隔（IP 和域名均可）
 > make build GATEWAY_HOSTS=203.0.113.10,tunnel.example.com
-> # 直接调用脚本时也可用 --gateway-hosts 或环境变量 GATEWAY_HOSTS
-> ./scripts/rebuild-all.sh --gateway-hosts 203.0.113.10
+> # 或直接调用脚本：./scripts/rebuild-all.sh --gateway-hosts 203.0.113.10
 > ```
->
-> 若未指定而使用默认的 localhost SAN，构建出的二进制在生产环境中 agent 将无法通过 TLS 验证。
 
 **构建流程**（4 步）：
 1. 构建 `certgen` 证书工具
 2. 准备根 CA（复用 / 新建 / 指定目录）
-3. 为 4 个目标平台生成 gateway + agent 证书（gateway 证书嵌入 `GATEWAY_HOSTS` 的 IP/DNS SAN）
+3. 为 4 个目标平台生成 gateway + agent 证书（默认 SAN `127.0.0.1,localhost`，可用 `GATEWAY_HOSTS` 追加）
 4. 交叉编译全部 8 个二进制到 `dist/`
 
 > ⚠️ **CA 一致性**：二进制内嵌了节点证书。若要让新二进制与**已部署的服务**兼容，

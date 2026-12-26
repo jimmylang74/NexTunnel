@@ -17,8 +17,9 @@ BUILD_TIME := $(shell date -u '+%Y-%m-%d_%H:%M:%S')
 # rebuild-ca 目标使用的 CA 目录（可用 make rebuild-ca CA_DIR=xxx 覆盖）
 CA_DIR ?= certs/ca
 
-# Gateway 证书 SAN（agent 用它做 TLS 主机名验证）。
-# 默认仅本地回环，生产构建必须传入真实 VPS IP/域名：
+# Gateway 证书 SAN（可选）。Agent 通过 CA pinning + mTLS 验证 Gateway，
+# 不做 IP/主机名验证，因此生产构建无需传入真实 VPS 地址。
+# 如需在证书中附加 IP/域名 SAN：
 #   make build GATEWAY_HOSTS=203.0.113.10,tunnel.example.com
 GATEWAY_HOSTS ?= 127.0.0.1,localhost
 
@@ -42,7 +43,7 @@ clean-build:
 	@GATEWAY_HOSTS="$(GATEWAY_HOSTS)" ./scripts/rebuild-all.sh --clean
 
 # 复用指定 CA 重建（例如复用当前部署 CA 使二进制兼容现有服务）
-# 用法: make rebuild-ca CA_DIR=scripts/certs/ca GATEWAY_HOSTS=<真实VPS_IP>
+# 用法: make rebuild-ca CA_DIR=scripts/certs/ca
 rebuild-ca:
 	@GATEWAY_HOSTS="$(GATEWAY_HOSTS)" ./scripts/rebuild-all.sh --ca-dir $(CA_DIR)
 
@@ -95,9 +96,9 @@ help:
 	@echo "  build-local  仅构建当前平台"
 	@echo ""
 	@echo "重要变量:"
-	@echo "  GATEWAY_HOSTS  Gateway 证书 SAN（生产构建必须传真实 VPS IP/域名）"
-	@echo "                 例: make build GATEWAY_HOSTS=203.0.113.10"
-	@echo "                 默认 127.0.0.1,localhost（仅本地测试！）"
+	@echo "  GATEWAY_HOSTS  Gateway 证书 SAN（可选；agent 用 CA pinning 验证，无需真实 IP）"
+	@echo "                 例: make build GATEWAY_HOSTS=203.0.113.10,tunnel.example.com"
+	@echo "                 默认 127.0.0.1,localhost"
 	@echo ""
 	@echo "其他目标:"
 	@echo "  proto        重新生成 protobuf 代码"
