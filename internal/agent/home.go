@@ -279,8 +279,7 @@ func (h *HomeAgent) forwardBackendToTunnel(tunnel *homeTunnel) {
 					log.Debugf("Tunnel %s: backend read error: %v", tunnel.ID, err)
 				}
 				// Backend disconnected, close tunnel
-				h.handleTunnelClose(tunnel.ID)
-				h.notifyTunnelClose(tunnel.ID)
+				h.closeTunnelIfOwner(tunnel, true)
 				return
 			}
 			wasLinked = false
@@ -322,10 +321,42 @@ func (h *HomeAgent) forwardBackendToTunnel(tunnel *homeTunnel) {
 				log.Debugf("Tunnel %s: backend read error: %v", tunnel.ID, err)
 			}
 			// Backend disconnected, close tunnel
-			h.handleTunnelClose(tunnel.ID)
-			h.notifyTunnelClose(tunnel.ID)
+			h.closeTunnelIfOwner(tunnel, true)
 			return
 		}
+	}
+}
+
+// closeTunnelIfOwner shuts down the given tunnel ONLY if it is still the
+// tunnel registered under its ID. This prevents a stale forwarder — e.g. one
+// whose backend connection was just replaced by a re-established TunnelOpen
+// after an outage — from tearing down the NEW tunnel and falsely notifying
+// the gateway that the tunnel is dead. Ownership is decided atomically under
+// the mutex, so a concurrent replacement either wins (and this becomes a
+// no-op) or loses (and the replacement finds no stale entry).
+func (h *HomeAgent) closeTunnelIfOwner(tunnel *homeTunnel, notify bool) {
+	h.mu.Lock()
+	owned := h.tunnels[tunnel.ID] == tunnel
+	if owned {
+		delete(h.tunnels, tunnel.ID)
+	}
+	h.mu.Unlock()
+
+	if !owned {
+		// A replacement owns this ID now (it has already shut this object
+		// down). Do not close, do not notify.
+		return
+	}
+
+	select {
+	case <-tunnel.Closed:
+	default:
+		close(tunnel.Closed)
+	}
+	tunnel.Conn.Close()
+	log.Infof("Tunnel %s closed", tunnel.ID)
+	if notify {
+		h.notifyTunnelClose(tunnel.ID)
 	}
 }
 
