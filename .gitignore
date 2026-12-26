@@ -3,12 +3,14 @@ dist/
 bin/
 
 # Certificates and keys (SENSITIVE - never commit)
-certs/
+# NOTE: use /certs/ (leading slash) so it ONLY matches the repo-root certs/
+# directory. A bare "certs/" would also match internal/certs/ (a Go SOURCE
+# package) and wrongly exclude its .go files from version control.
+/certs/
 *.crt
 *.key
 *.pem
-internal/certs/embedded/*.crt
-internal/certs/embedded/*.key
+internal/certs/embedded/
 
 # Configuration with sensitive data
 deploy/*.yaml

@@ -41,6 +41,9 @@ GATEWAY_HOSTS="${GATEWAY_HOSTS:-127.0.0.1,localhost}"
 
 cd "$PROJECT_DIR"
 
+# 确保 embedded 目录存在（fresh clone 时该目录不存在，go:embed 需要它）
+mkdir -p "$CERT_DIR"
+
 # 解析参数
 while [[ $# -gt 0 ]]; do
     case $1 in
