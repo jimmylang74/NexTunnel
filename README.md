@@ -98,20 +98,22 @@ make help
 ```
 dist/
 ├── linux-amd64/
-│   ├── gateway
-│   └── tunnel-agent
+│   ├── gateway-v1.1.0
+│   └── tunnel-agent-v1.1.0
 ├── linux-arm64/
 ├── windows-amd64/
-│   ├── gateway.exe
-│   └── tunnel-agent.exe
+│   ├── gateway-v1.1.0.exe
+│   └── tunnel-agent-v1.1.0.exe
 └── windows-arm64/
 ```
+
+> 注：二进制文件名带版本号（示例为 v1.1.0，实际随构建时的 git tag 变化），便于直接确认版本。部署时建议重命名为固定名称（如 `gateway`），与 systemd 服务路径保持一致。
 
 ### 2. 部署 Gateway（VPS）
 
 ```bash
 # 上传 gateway 二进制和配置到 VPS
-scp dist/linux-amd64/gateway root@vps:/opt/nextunnel/
+scp dist/linux-amd64/gateway-v1.1.0 root@vps:/opt/nextunnel/gateway
 scp configs/gateway.example.yaml root@vps:/opt/nextunnel/gateway.yaml
 
 # 在 VPS 上编辑配置
@@ -129,7 +131,7 @@ cd /opt/nextunnel
 
 ```bash
 # 上传 tunnel-agent 和配置
-scp dist/linux-amd64/tunnel-agent user@home:/opt/nextunnel/
+scp dist/linux-amd64/tunnel-agent-v1.1.0 user@home:/opt/nextunnel/tunnel-agent
 scp configs/home.example.yaml user@home:/opt/nextunnel/tunnel-agent.yaml
 
 # 编辑配置，修改 vps_address 和 backends
@@ -144,7 +146,7 @@ cd /opt/nextunnel
 
 ```bash
 # 上传 tunnel-agent
-scp dist/windows-amd64/tunnel-agent.exe C:\nextunnel\
+scp dist/windows-amd64/tunnel-agent-v1.1.0.exe C:\nextunnel\tunnel-agent.exe
 
 # 首次运行（自动拉取节点信息并生成配置）
 tunnel-agent.exe --vps YOUR_VPS_IP:9001

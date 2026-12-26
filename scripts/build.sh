@@ -49,11 +49,11 @@ for TARGET_INFO in "${TARGETS[@]}"; do
         echo "  Building gateway..."
         CGO_ENABLED=0 GOOS=$GOOS GOARCH=$GOARCH go build \
             -ldflags "$LDFLAGS" \
-            -o "$OUT_DIR/gateway" \
+            -o "$OUT_DIR/gateway-$VERSION" \
             ./cmd/gateway
         
         if [ "$GOOS" = "windows" ]; then
-            mv "$OUT_DIR/gateway" "$OUT_DIR/gateway.exe"
+            mv "$OUT_DIR/gateway-$VERSION" "$OUT_DIR/gateway-$VERSION.exe"
         fi
     fi
     
@@ -70,11 +70,11 @@ for TARGET_INFO in "${TARGETS[@]}"; do
         echo "  Building tunnel-agent..."
         CGO_ENABLED=0 GOOS=$GOOS GOARCH=$GOARCH go build \
             -ldflags "$LDFLAGS -X github.com/nexTunnel/nexTunnel/internal/agent.BuildClientName=$CLIENT_NAME" \
-            -o "$OUT_DIR/tunnel-agent" \
+            -o "$OUT_DIR/tunnel-agent-$VERSION" \
             ./cmd/tunnel-agent
         
         if [ "$GOOS" = "windows" ]; then
-            mv "$OUT_DIR/tunnel-agent" "$OUT_DIR/tunnel-agent.exe"
+            mv "$OUT_DIR/tunnel-agent-$VERSION" "$OUT_DIR/tunnel-agent-$VERSION.exe"
         fi
     fi
     
