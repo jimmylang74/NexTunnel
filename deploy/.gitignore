@@ -1,0 +1,9 @@
+# Ignore all actual deployment configs and binaries
+*.yaml
+*.yml
+*.exe
+gateway
+tunnel-agent
+*.crt
+*.key
+*.pem

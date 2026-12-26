@@ -1,0 +1,50 @@
+# Build outputs
+dist/
+bin/
+
+# Certificates and keys (SENSITIVE - never commit)
+certs/
+*.crt
+*.key
+*.pem
+internal/certs/embedded/*.crt
+internal/certs/embedded/*.key
+
+# Configuration with sensitive data
+deploy/*.yaml
+deploy/*.yml
+!deploy/*.example.yaml
+
+# Log files
+*.log
+logs/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Go
+vendor/
+go.work
+go.work.sum
+
+# Binary placeholders
+internal/certs/embedded/node.crt
+internal/certs/embedded/node.key
+internal/certs/embedded/ca.crt
+
+# Deployment scripts with sensitive data
+scripts/deploy.sh
+deploy/scripts/
+
+# Deployment artifacts in scripts/
+scripts/*.yaml
+scripts/gateway
+scripts/tunnel-agent*
+scripts/certs/

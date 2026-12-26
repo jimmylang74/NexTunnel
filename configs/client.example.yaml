@@ -1,0 +1,20 @@
+# NexTunnel Client Agent Configuration
+# 首次运行时会自动生成此配置文件
+# 角色：client
+role: client
+# 客户端名称（构建时自动生成）
+client_name: nexTunnel-client
+# Gateway 地址（VPS 的 IP:Port，对应 client_port）
+vps_address: YOUR_VPS_IP:9001
+# 本地代理映射（首次运行时从 Gateway 拉取节点信息自动生成）
+proxies:
+  - node_name: home-01
+    backend_name: model-api
+    local_addr: 0.0.0.0:8080
+  - node_name: home-01
+    backend_name: git-service
+    local_addr: 0.0.0.0:3000
+# 日志文件路径
+log_file: nextunnel-client.log
+# 守护进程模式
+daemon: false

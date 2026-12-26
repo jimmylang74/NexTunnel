@@ -1,0 +1,17 @@
+# NexTunnel Home Agent Configuration
+# 角色：home
+role: home
+# 节点名称（向 Gateway 注册时使用的名称）
+node_name: home-01
+# Gateway 地址（VPS 的 IP:Port，对应 node_port）
+vps_address: YOUR_VPS_IP:9000
+# 需要透传的本地后端列表（请替换为实际的本地服务地址）
+backends:
+  - name: model-api
+    address: 192.0.2.10:8080
+  - name: git-service
+    address: 192.0.2.20:3000
+# 日志文件路径
+log_file: /var/log/nextunnel/home-agent.log
+# 守护进程模式
+daemon: false
