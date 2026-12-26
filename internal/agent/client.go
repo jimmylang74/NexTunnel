@@ -137,6 +137,10 @@ func (c *ClientAgent) runStream(ctx context.Context) error {
 			case msg := <-sendCh:
 				if err := stream.Send(msg); err != nil {
 					log.Errorf("Send error: %v", err)
+					// The stream is dead: mark the link down immediately so
+					// tunnel forwarders buffer instead of writing into this
+					// send loop's channel (which is about to be orphaned).
+					c.clearLink()
 					return
 				}
 			case <-stopCh:
@@ -168,6 +172,7 @@ func (c *ClientAgent) runStream(ctx context.Context) error {
 			// will dial again and the Gateway resumes suspended tunnels within
 			// its grace period.
 			c.clearLink()
+			close(linkCh)
 			close(stopCh)
 			<-sendDone
 			return fmt.Errorf("recv error: %w", err)
@@ -394,19 +399,36 @@ func (c *ClientAgent) forwardLocalToTunnel(tunnel *clientTunnel) {
 			data := make([]byte, n)
 			copy(data, buf[:n])
 
-			msg := &pb.ClientMessage{
-				Payload: &pb.ClientMessage_TunnelData{
-					TunnelData: &pb.TunnelData{TunnelId: tunnel.ID, Data: data},
-				},
-			}
-			select {
-			case ch <- msg:
-			case <-tunnel.Closed:
-				return
-			case <-link:
-				// Link died mid-send: buffer the data so it is not lost.
+			// Re-check the link before sending. It may have died or been
+			// replaced (the agent reconnected) while we were blocked in Read
+			// above; the ch captured at the top of the loop may then belong to
+			// a retired send loop, and writing to it would silently drop the
+			// chunk. Buffer instead whenever the live link is not the one just
+			// verified, and force re-announce + flush on the next link-up so
+			// ordering is preserved.
+			curCh, curLink := c.currentLink()
+			if curCh == nil || curCh != ch {
+				wasLinked = false
 				if !c.bufferClientData(tunnel, data) {
 					return
+				}
+			} else {
+				msg := &pb.ClientMessage{
+					Payload: &pb.ClientMessage_TunnelData{
+						TunnelData: &pb.TunnelData{TunnelId: tunnel.ID, Data: data},
+					},
+				}
+				select {
+				case curCh <- msg:
+				case <-tunnel.Closed:
+					return
+				case <-curLink:
+					// Link died in the instant between the check and the send:
+					// buffer it and re-announce + flush on the next link-up.
+					wasLinked = false
+					if !c.bufferClientData(tunnel, data) {
+						return
+					}
 				}
 			}
 		}
