@@ -64,6 +64,15 @@ message Heartbeat {
   int64 timestamp = 1;
 }
 
+// NodeStatus is an event-driven ("on-demand") notification sent by the
+// Gateway to Client Agents when a node's connectivity state changes
+// (registered -> online, unregistered -> offline). It carries no periodic
+// traffic; it is only emitted on actual state transitions.
+message NodeStatus {
+  string node_name = 1;
+  bool online = 2;
+}
+
 // ==================== Client Side ====================
 
 message ClientMessage {
@@ -77,6 +86,7 @@ message ClientMessage {
     ListNodesRequest list_nodes = 7;
     NodeListResponse node_list = 8;
     Heartbeat heartbeat = 9;
+    NodeStatus node_status = 10;
   }
 }
 

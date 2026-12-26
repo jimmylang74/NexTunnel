@@ -8,6 +8,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 
 	"github.com/nexTunnel/nexTunnel/internal/certs"
 	"github.com/nexTunnel/nexTunnel/internal/config"
@@ -16,16 +17,15 @@ import (
 )
 
 const (
-	sendChanSize    = 256
-	heartbeatInterval = 15 * time.Second
-	recvTimeout       = 90 * time.Second // 6x heartbeat interval
+	sendChanSize      = 256
+	heartbeatInterval = 5 * time.Minute
 )
 
 // Server is the Gateway gRPC server.
 type Server struct {
-	cfg    *config.GatewayConfig
-	hub    *Hub
-	nodeSrv *grpc.Server
+	cfg       *config.GatewayConfig
+	hub       *Hub
+	nodeSrv   *grpc.Server
 	clientSrv *grpc.Server
 }
 
@@ -60,13 +60,23 @@ func (s *Server) Start(ctx context.Context) error {
 		return fmt.Errorf("listen client port %d: %w", s.cfg.ClientPort, err)
 	}
 
+	// Relax keepalive enforcement. grpc-go's server default (MinTime=5min,
+	// 3 strikes -> GOAWAY too_many_pings) would reject the agents' 60s
+	// keepalive PINGs (sent to keep NAT mappings alive). The Gateway enforces
+	// mTLS (only CA-signed agents connect), so a lenient policy is safe: it
+	// guards only against our own misconfiguration, not malicious clients.
+	kep := keepalive.EnforcementPolicy{
+		MinTime:             25 * time.Second,
+		PermitWithoutStream: true,
+	}
+
 	// Start node gRPC server with mTLS
-	nodeSrv := grpc.NewServer(grpc.Creds(creds))
+	nodeSrv := grpc.NewServer(grpc.Creds(creds), grpc.KeepaliveEnforcementPolicy(kep))
 	pb.RegisterNodeServiceServer(nodeSrv, &nodeServiceImpl{hub: s.hub})
 	s.nodeSrv = nodeSrv
 
 	// Start client gRPC server with mTLS
-	clientSrv := grpc.NewServer(grpc.Creds(creds))
+	clientSrv := grpc.NewServer(grpc.Creds(creds), grpc.KeepaliveEnforcementPolicy(kep))
 	pb.RegisterClientServiceServer(clientSrv, &clientServiceImpl{hub: s.hub})
 	s.clientSrv = clientSrv
 
@@ -110,15 +120,26 @@ func (s *nodeServiceImpl) Stream(stream pb.NodeService_StreamServer) error {
 	ctx := stream.Context()
 	sendCh := make(chan *pb.NodeMessage, sendChanSize)
 	done := make(chan struct{})
+	// stopCh terminates the send loop and the heartbeat monitor for THIS
+	// stream. sendCh is intentionally NEVER closed: closing a channel that
+	// other goroutines (monitorNode, hub senders) may still write to causes
+	// "panic: send on closed channel" (observed in production). Instead,
+	// every sender selects on stopCh, and teardown just closes stopCh.
+	stopCh := make(chan struct{})
 
 	var nodeName string
 
 	// Start send loop
 	go func() {
 		defer close(done)
-		for msg := range sendCh {
-			if err := stream.Send(msg); err != nil {
-				log.Errorf("Node send error: %v", err)
+		for {
+			select {
+			case msg := <-sendCh:
+				if err := stream.Send(msg); err != nil {
+					log.Errorf("Node send error: %v", err)
+					return
+				}
+			case <-stopCh:
 				return
 			}
 		}
@@ -128,24 +149,26 @@ func (s *nodeServiceImpl) Stream(stream pb.NodeService_StreamServer) error {
 	for {
 		msg, err := stream.Recv()
 		if err != nil {
-			// UnregisterNode will close sendCh and wait for done
+			// Remove the node from the hub if this stream still owns the
+			// current registration (identity-checked; a stale stream is a
+			// no-op). The hub never closes stopCh — the stream owns it.
 			if nodeName != "" {
-				s.hub.UnregisterNode(nodeName)
-			} else {
-				// If not registered yet, just clean up
-				close(sendCh)
-				<-done
+				s.hub.UnregisterNode(nodeName, stopCh)
 			}
+			// Terminate this stream's send loop (single close, stream-owned),
+			// then wait for it to exit before returning.
+			close(stopCh)
+			<-done
 			return err
 		}
 
 		switch p := msg.Payload.(type) {
 		case *pb.NodeMessage_Register:
 			nodeName = p.Register.NodeName
-			s.hub.RegisterNode(nodeName, p.Register.Backends, stream, sendCh, done)
+			s.hub.RegisterNode(nodeName, p.Register.Backends, stream, sendCh, done, stopCh)
 
 			// Start heartbeat monitor for this node
-			go s.monitorNode(ctx, nodeName, stream, sendCh)
+			go s.monitorNode(ctx, nodeName, stopCh, sendCh)
 
 		default:
 			if nodeName != "" {
@@ -155,13 +178,15 @@ func (s *nodeServiceImpl) Stream(stream pb.NodeService_StreamServer) error {
 	}
 }
 
-func (s *nodeServiceImpl) monitorNode(ctx context.Context, nodeName string, stream pb.NodeService_StreamServer, sendCh chan *pb.NodeMessage) {
+func (s *nodeServiceImpl) monitorNode(ctx context.Context, nodeName string, stopCh <-chan struct{}, sendCh chan *pb.NodeMessage) {
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-stopCh:
 			return
 		case <-ticker.C:
 			// Send heartbeat to node
@@ -172,6 +197,8 @@ func (s *nodeServiceImpl) monitorNode(ctx context.Context, nodeName string, stre
 			}
 			select {
 			case sendCh <- msg:
+			case <-stopCh:
+				return
 			default:
 				log.Warnf("Node %s send channel full, may be disconnected", nodeName)
 				return
@@ -190,15 +217,23 @@ type clientServiceImpl struct {
 func (s *clientServiceImpl) Stream(stream pb.ClientService_StreamServer) error {
 	sendCh := make(chan *pb.ClientMessage, sendChanSize)
 	done := make(chan struct{})
+	// stopCh terminates this stream's send loop; sendCh is never closed
+	// (see the node Stream for the rationale — avoids send-on-closed panic).
+	stopCh := make(chan struct{})
 
 	var clientName string
 
 	// Start send loop
 	go func() {
 		defer close(done)
-		for msg := range sendCh {
-			if err := stream.Send(msg); err != nil {
-				log.Errorf("Client send error: %v", err)
+		for {
+			select {
+			case msg := <-sendCh:
+				if err := stream.Send(msg); err != nil {
+					log.Errorf("Client send error: %v", err)
+					return
+				}
+			case <-stopCh:
 				return
 			}
 		}
@@ -208,21 +243,23 @@ func (s *clientServiceImpl) Stream(stream pb.ClientService_StreamServer) error {
 	for {
 		msg, err := stream.Recv()
 		if err != nil {
-			// UnregisterClient will close sendCh and wait for done
+			// Remove the client from the hub if this stream still owns the
+			// current registration (identity-checked; a stale stream is a
+			// no-op). The hub never closes stopCh — the stream owns it.
 			if clientName != "" {
-				s.hub.UnregisterClient(clientName)
-			} else {
-				// If not registered yet, just clean up
-				close(sendCh)
-				<-done
+				s.hub.UnregisterClient(clientName, stopCh)
 			}
+			// Terminate this stream's send loop (single close, stream-owned),
+			// then wait for it to exit before returning.
+			close(stopCh)
+			<-done
 			return err
 		}
 
 		switch p := msg.Payload.(type) {
 		case *pb.ClientMessage_Register:
 			clientName = p.Register.ClientName
-			s.hub.RegisterClient(clientName, stream, sendCh, done)
+			s.hub.RegisterClient(clientName, stream, sendCh, done, stopCh)
 
 		default:
 			if clientName != "" {

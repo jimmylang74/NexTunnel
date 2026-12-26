@@ -30,12 +30,12 @@ type ClientAgent struct {
 }
 
 type clientTunnel struct {
-	ID         string
-	NodeName   string
+	ID          string
+	NodeName    string
 	BackendName string
-	LocalConn  net.Conn
-	Acked      chan struct{}
-	Closed     chan struct{}
+	LocalConn   net.Conn
+	Acked       chan struct{}
+	Closed      chan struct{}
 }
 
 // NewClientAgent creates a new ClientAgent.
@@ -137,6 +137,8 @@ func (c *ClientAgent) runStream(ctx context.Context) error {
 			log.Infof("Received node list: %d nodes", len(p.NodeList.Nodes))
 		case *pb.ClientMessage_Heartbeat:
 			// Heartbeat from gateway
+		case *pb.ClientMessage_NodeStatus:
+			c.handleNodeStatus(p.NodeStatus)
 		default:
 			log.Warnf("Unknown message type from gateway")
 		}
@@ -335,6 +337,28 @@ func (c *ClientAgent) handleTunnelClose(tunnelID string) {
 func (c *ClientAgent) handleTunnelError(tunnelID string, message string) {
 	log.Errorf("Tunnel %s: error from gateway: %s", tunnelID, message)
 	c.removeTunnel(tunnelID)
+}
+
+// handleNodeStatus processes event-driven node online/offline notifications
+// from the Gateway. Only nodes referenced by this client's proxy configuration
+// are reported; new local connections to a returned node will automatically
+// establish fresh tunnels on demand.
+func (c *ClientAgent) handleNodeStatus(ns *pb.NodeStatus) {
+	relevant := false
+	for _, p := range c.Config.Proxies {
+		if p.NodeName == ns.NodeName {
+			relevant = true
+			break
+		}
+	}
+	if !relevant {
+		return
+	}
+	if ns.Online {
+		log.Infof("Node %s is back online", ns.NodeName)
+	} else {
+		log.Warnf("Node %s went offline", ns.NodeName)
+	}
 }
 
 func (c *ClientAgent) removeTunnel(tunnelID string) {

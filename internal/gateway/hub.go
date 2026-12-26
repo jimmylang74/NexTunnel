@@ -29,23 +29,23 @@ type TunnelRoute struct {
 
 // NodeConn represents a connected Home Agent.
 type NodeConn struct {
-	Name         string
-	Backends     []*pb.Backend
-	Stream       pb.NodeService_StreamServer
-	SendCh       chan *pb.NodeMessage
-	Done         chan struct{}
-	Connected    bool
-	closeSendCh  sync.Once
+	Name      string
+	Backends  []*pb.Backend
+	Stream    pb.NodeService_StreamServer
+	SendCh    chan *pb.NodeMessage
+	Done      chan struct{}
+	StopCh    chan struct{} // closed by the owning stream to terminate its goroutines
+	Connected bool
 }
 
 // ClientConn represents a connected Client Agent.
 type ClientConn struct {
-	Name         string
-	Stream       pb.ClientService_StreamServer
-	SendCh       chan *pb.ClientMessage
-	Done         chan struct{}
-	Connected    bool
-	closeSendCh  sync.Once
+	Name      string
+	Stream    pb.ClientService_StreamServer
+	SendCh    chan *pb.ClientMessage
+	Done      chan struct{}
+	StopCh    chan struct{} // closed by the owning stream to terminate its goroutines
+	Connected bool
 }
 
 // NewHub creates a new Hub.
@@ -63,15 +63,21 @@ func (h *Hub) Stats() *Stats {
 	return h.stats
 }
 
-// RegisterNode registers a Home Agent.
-func (h *Hub) RegisterNode(name string, backends []*pb.Backend, stream pb.NodeService_StreamServer, sendCh chan *pb.NodeMessage, done chan struct{}) {
+// RegisterNode registers a Home Agent. The stopCh belongs to the owning
+// stream; the hub never closes it (the stream closes it when its recv loop
+// exits), so the hub must not treat re-registration as a channel close.
+func (h *Hub) RegisterNode(name string, backends []*pb.Backend, stream pb.NodeService_StreamServer, sendCh chan *pb.NodeMessage, done chan struct{}, stopCh chan struct{}) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	if existing, ok := h.nodes[name]; ok {
-		log.Warnf("Node %s re-registering, closing old connection", name)
-		close(existing.SendCh)
-		<-existing.Done
+		// A newer connection for this name arrived while the old stream is
+		// still being torn down. Replace the mapping; the old stream cleans
+		// up its own goroutines when its recv loop exits (identity-checked
+		// in UnregisterNode, so it will NOT remove this new connection).
+		log.Warnf("Node %s re-registering, replacing stale connection", name)
+		existing.Connected = false
+		h.stats.NodeDisconnected(name)
 	}
 
 	h.nodes[name] = &NodeConn{
@@ -80,27 +86,34 @@ func (h *Hub) RegisterNode(name string, backends []*pb.Backend, stream pb.NodeSe
 		Stream:    stream,
 		SendCh:    sendCh,
 		Done:      done,
+		StopCh:    stopCh,
 		Connected: true,
 	}
 	h.stats.NodeConnected(name)
 	log.Infof("Node registered: %s (backends: %d)", name, len(backends))
+
+	// Event-driven notification: tell all connected clients this node is online.
+	go h.broadcastNodeStatus(name, true)
 }
 
-// UnregisterNode removes a Home Agent.
-func (h *Hub) UnregisterNode(name string) {
+// UnregisterNode removes a Home Agent, but ONLY if the connection in the hub
+// is still the one identified by stopCh. If a newer connection already
+// replaced it, this is a no-op (prevents a stale stream from killing the
+// current connection). stopCh is NOT closed here — the owning stream closes it.
+func (h *Hub) UnregisterNode(name string, stopCh chan struct{}) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 
-	if nc, ok := h.nodes[name]; ok {
-		nc.Connected = false
-		nc.closeSendCh.Do(func() {
-			close(nc.SendCh)
-		})
-		<-nc.Done
-		delete(h.nodes, name)
-		h.stats.NodeDisconnected(name)
-		log.Infof("Node unregistered: %s", name)
+	nc, ok := h.nodes[name]
+	if !ok || nc.StopCh != stopCh {
+		// Stale cleanup: a newer connection is current. Do nothing.
+		h.mu.Unlock()
+		return
 	}
+
+	nc.Connected = false
+	delete(h.nodes, name)
+	h.stats.NodeDisconnected(name)
+	log.Infof("Node unregistered: %s", name)
 
 	// Close all tunnels associated with this node
 	for id, route := range h.tunnels {
@@ -116,23 +129,31 @@ func (h *Hub) UnregisterNode(name string) {
 						},
 					},
 				}:
+				case <-cc.StopCh:
 				default:
 				}
 			}
 			delete(h.tunnels, id)
 		}
 	}
+
+	h.mu.Unlock()
+
+	// Event-driven notification (outside the lock; broadcastNodeStatus
+	// takes an RLock itself).
+	go h.broadcastNodeStatus(name, false)
 }
 
-// RegisterClient registers a Client Agent.
-func (h *Hub) RegisterClient(name string, stream pb.ClientService_StreamServer, sendCh chan *pb.ClientMessage, done chan struct{}) {
+// RegisterClient registers a Client Agent. See RegisterNode for the
+// stopCh ownership rules (the hub never closes it).
+func (h *Hub) RegisterClient(name string, stream pb.ClientService_StreamServer, sendCh chan *pb.ClientMessage, done chan struct{}, stopCh chan struct{}) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	if existing, ok := h.clients[name]; ok {
-		log.Warnf("Client %s re-registering, closing old connection", name)
-		close(existing.SendCh)
-		<-existing.Done
+		log.Warnf("Client %s re-registering, replacing stale connection", name)
+		existing.Connected = false
+		h.stats.ClientDisconnected(name)
 	}
 
 	h.clients[name] = &ClientConn{
@@ -140,27 +161,29 @@ func (h *Hub) RegisterClient(name string, stream pb.ClientService_StreamServer, 
 		Stream:    stream,
 		SendCh:    sendCh,
 		Done:      done,
+		StopCh:    stopCh,
 		Connected: true,
 	}
 	h.stats.ClientConnected(name)
 	log.Infof("Client registered: %s", name)
 }
 
-// UnregisterClient removes a Client Agent.
-func (h *Hub) UnregisterClient(name string) {
+// UnregisterClient removes a Client Agent, but ONLY if the connection in the
+// hub is still the one identified by stopCh (see UnregisterNode).
+func (h *Hub) UnregisterClient(name string, stopCh chan struct{}) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 
-	if cc, ok := h.clients[name]; ok {
-		cc.Connected = false
-		cc.closeSendCh.Do(func() {
-			close(cc.SendCh)
-		})
-		<-cc.Done
-		delete(h.clients, name)
-		h.stats.ClientDisconnected(name)
-		log.Infof("Client unregistered: %s", name)
+	cc, ok := h.clients[name]
+	if !ok || cc.StopCh != stopCh {
+		// Stale cleanup: a newer connection is current. Do nothing.
+		h.mu.Unlock()
+		return
 	}
+
+	cc.Connected = false
+	delete(h.clients, name)
+	h.stats.ClientDisconnected(name)
+	log.Infof("Client unregistered: %s", name)
 
 	// Close all tunnels associated with this client
 	for id, route := range h.tunnels {
@@ -172,12 +195,15 @@ func (h *Hub) UnregisterClient(name string) {
 						TunnelClose: &pb.TunnelClose{TunnelId: id},
 					},
 				}:
+				case <-nc.StopCh:
 				default:
 				}
 			}
 			delete(h.tunnels, id)
 		}
 	}
+
+	h.mu.Unlock()
 }
 
 // GetNode returns a node by name.
@@ -370,28 +396,66 @@ func (h *Hub) HandleNodeError(tunnelID string, message string) {
 
 func (h *Hub) sendToNode(nodeName string, msg *pb.NodeMessage) {
 	h.mu.RLock()
-	nc, ok := h.nodes[nodeName]
-	h.mu.RUnlock()
+	defer h.mu.RUnlock()
 
-	if ok && nc.Connected {
-		select {
-		case nc.SendCh <- msg:
-		default:
-			log.Warnf("Failed to send to node %s (channel full)", nodeName)
-		}
+	nc, ok := h.nodes[nodeName]
+	if !ok || !nc.Connected {
+		return
+	}
+	select {
+	case nc.SendCh <- msg:
+	case <-nc.StopCh:
+	default:
+		log.Warnf("Failed to send to node %s (channel full)", nodeName)
 	}
 }
 
 func (h *Hub) sendToClient(clientName string, msg *pb.ClientMessage) {
 	h.mu.RLock()
+	defer h.mu.RUnlock()
+
 	cc, ok := h.clients[clientName]
+	if !ok || !cc.Connected {
+		return
+	}
+	select {
+	case cc.SendCh <- msg:
+	case <-cc.StopCh:
+	default:
+		log.Warnf("Failed to send to client %s (channel full)", clientName)
+	}
+}
+
+// broadcastNodeStatus sends a node online/offline event to all connected
+// clients. This is the "on-demand" (event-driven) part of the notification
+// scheme: it only fires on actual node state transitions, adding no periodic
+// traffic. Clients decide for themselves whether the node matters (via their
+// own proxy configuration).
+func (h *Hub) broadcastNodeStatus(nodeName string, online bool) {
+	msg := &pb.ClientMessage{
+		Payload: &pb.ClientMessage_NodeStatus{
+			NodeStatus: &pb.NodeStatus{
+				NodeName: nodeName,
+				Online:   online,
+			},
+		},
+	}
+
+	h.mu.RLock()
+	clients := make([]*ClientConn, 0, len(h.clients))
+	for _, cc := range h.clients {
+		if cc.Connected {
+			clients = append(clients, cc)
+		}
+	}
 	h.mu.RUnlock()
 
-	if ok && cc.Connected {
+	for _, cc := range clients {
 		select {
 		case cc.SendCh <- msg:
+		case <-cc.StopCh:
 		default:
-			log.Warnf("Failed to send to client %s (channel full)", clientName)
+			log.Warnf("Failed to send node status to client %s (channel full)", cc.Name)
 		}
 	}
 }
@@ -441,21 +505,18 @@ func (h *Hub) SendNodeList(clientName string) {
 	})
 }
 
-// Shutdown closes all connections.
+// Shutdown marks all connections as disconnected. Streams own their stopCh
+// and terminate their goroutines when their recv loops exit, so the hub does
+// not close any channels here: closing SendCh (or StopCh) from the hub would
+// race with stream-owned goroutines and risk send-on-closed panics.
 func (h *Hub) Shutdown() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	for _, nc := range h.nodes {
-		if nc.Connected {
-			close(nc.SendCh)
-			<-nc.Done
-		}
+		nc.Connected = false
 	}
 	for _, cc := range h.clients {
-		if cc.Connected {
-			close(cc.SendCh)
-			<-cc.Done
-		}
+		cc.Connected = false
 	}
 }

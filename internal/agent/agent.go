@@ -18,8 +18,30 @@ import (
 const (
 	reconnectDelay    = 3 * time.Second
 	maxReconnectDelay = 30 * time.Second
-	heartbeatInterval = 15 * time.Second
-	dialTimeout       = 10 * time.Second
+	// heartbeatInterval is the application-level heartbeat interval
+	// (Heartbeat DATA frames sent by agents to the Gateway and by the
+	// Gateway to nodes). Unified to 5 minutes to minimize idle traffic.
+	heartbeatInterval = 5 * time.Minute
+	// grpcKeepaliveInterval is the HTTP/2 keepalive PING interval.
+	// Set to 60s so the agent emits outbound traffic often enough to keep
+	// NAT/route mappings alive. The 5min application heartbeat alone is too
+	// sparse: home NAT idle timeouts (commonly 30s-5min) can expire the
+	// mapping between heartbeats, silently killing the connection (symptom:
+	// "keepalive ping failed to receive ACK within timeout").
+	// The Gateway relaxes its keepalive enforcement MinTime to 25s (see
+	// internal/gateway/server.go) so these 60s PINGs are accepted, and BDP
+	// auto-tuning is disabled on the agent (initialConnWindowSize below) so
+	// no extra BDP PINGs are emitted while data is flowing. Without both,
+	// the Gateway would terminate connections with ENHANCE_YOUR_CALM /
+	// too_many_pings (grpc-go server default: MinTime=5min, 3 strikes -> GOAWAY).
+	grpcKeepaliveInterval = 60 * time.Second
+	// initialConnWindowSize disables grpc-go's BDP auto-tuning and pins the
+	// connection flow-control window to a fixed 1 MiB. BDP emits a PING per
+	// received DATA frame (~1/RTT during transfers) which would trip the
+	// Gateway's ping-strike enforcement. Any value >= grpc-go's defaultWindowSize
+	// (65535) turns the dynamic window (and thus BDP) off.
+	initialConnWindowSize = 1 << 20
+	dialTimeout           = 10 * time.Second
 )
 
 // BaseAgent contains common agent functionality.
@@ -48,9 +70,11 @@ func (a *BaseAgent) ConnectToGateway(ctx context.Context) error {
 
 	creds := credentials.NewTLS(tlsConfig)
 
-	// Keepalive parameters
+	// Keepalive parameters: 60s PING interval keeps NAT mappings alive; the
+	// Gateway's enforcement MinTime (25s) accepts them. Timeout=5s: reconnect
+	// if a PING goes unacknowledged (fast dead-connection detection).
 	kp := keepalive.ClientParameters{
-		Time:                heartbeatInterval,
+		Time:                grpcKeepaliveInterval,
 		Timeout:             5 * time.Second,
 		PermitWithoutStream: true,
 	}
@@ -63,6 +87,8 @@ func (a *BaseAgent) ConnectToGateway(ctx context.Context) error {
 	conn, err := grpc.DialContext(dialCtx, a.Config.VPSAddress,
 		grpc.WithTransportCredentials(creds),
 		grpc.WithKeepaliveParams(kp),
+		// Disable BDP auto-tuning (no BDP PINGs) + fixed 1MiB conn window.
+		grpc.WithInitialConnWindowSize(initialConnWindowSize),
 		grpc.WithBlock(),
 		grpc.WithReturnConnectionError(),
 	)
