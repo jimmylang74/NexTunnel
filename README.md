@@ -38,47 +38,43 @@
 
 ### 1. 构建
 
-**推荐使用统一重建脚本**（从根证书开始自动生成证书并交叉编译所有平台）：
+项目根目录提供了 **Makefile** 作为统一构建入口（底层调用 `scripts/rebuild-all.sh`，
+从根证书开始自动生成证书并交叉编译所有平台）：
 
 ```bash
 # 安装依赖
 go mod download
 
-# 全量重建：生成根 CA + 所有节点证书 + 编译全部平台二进制
-./scripts/rebuild-all.sh
+# 全量重建（默认）：生成/复用 CA + 所有节点证书 + 编译全部平台二进制
+make          # 或 make build
 
-# 复用已有 CA（若 certs/ca/ 已存在则复用，否则新建）
-./scripts/rebuild-all.sh
+# 全新 CA 重建（用于完全重新部署，所有服务需用新证书重新部署）
+make fresh
 
-# 强制生成全新 CA（用于完全重新部署，需重新部署所有服务）
-./scripts/rebuild-all.sh --fresh
+# 先清理旧构建产物再全量重建
+make clean-build
 
-# 复用指定目录的 CA（例如复用当前部署的 CA，使新二进制兼容现有服务）
-./scripts/rebuild-all.sh --ca-dir scripts/certs/ca
+# 复用指定 CA 重建（例如复用当前部署的 CA，使新二进制兼容现有服务）
+make rebuild-ca CA_DIR=scripts/certs/ca
 
-# 先清理旧构建产物再重建
-./scripts/rebuild-all.sh --clean
+# 仅构建当前平台（需 internal/certs/embedded/ 已有证书）
+make build-local
+
+# 查看所有可用目标
+make help
 ```
 
-**脚本流程**（4 步）：
+**构建流程**（4 步）：
 1. 构建 `certgen` 证书工具
 2. 准备根 CA（复用 / 新建 / 指定目录）
 3. 为 4 个目标平台生成 gateway + agent 证书
 4. 交叉编译全部 8 个二进制到 `dist/`
 
 > ⚠️ **CA 一致性**：二进制内嵌了节点证书。若要让新二进制与**已部署的服务**兼容，
-> 重建时必须使用相同的 CA（`--ca-dir` 指向该 CA 目录）；若生成全新 CA（`--fresh`），
+> 重建时必须使用相同的 CA（`make rebuild-ca CA_DIR=<CA目录>`）；若生成全新 CA（`make fresh`），
 > 则所有服务都需要用新证书重新部署。
 
-**其他方式**：
-
-```bash
-# 使用 Makefile（等价于默认模式重建）
-make build
-
-# 仅构建当前平台（不生成证书，需已有 internal/certs/embedded/ 证书）
-make build-local
-```
+> 💡 也可直接运行底层脚本：`./scripts/rebuild-all.sh [--fresh|--ca-dir DIR|--clean]`
 
 > 🔒 **安全提醒**：构建出的二进制内嵌了节点私钥，**请勿公开发布**（不要上传到公共 Release）。
 > 根 CA 私钥（`certs/ca/ca.key`）是最高机密，请妥善保管。
